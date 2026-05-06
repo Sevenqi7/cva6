@@ -101,6 +101,10 @@ module issue_read_operands
     input logic cvxif_ready_i,
     // CVXIF offloaded instruction - TO_BE_COMPLETED
     output logic [31:0] cvxif_off_instr_o,
+    // S3K CLB FU is ready - EX_STAGE
+    input logic clb_ready_i,
+    // S3K CLB FU is valid - EX_STAGE
+    output logic clb_valid_o,
     // TO_BE_COMPLETED - TO_BE_COMPLETED
     input logic [CVA6Cfg.NrCommitPorts-1:0][4:0] waddr_i,
     // TO_BE_COMPLETED - TO_BE_COMPLETED
@@ -133,6 +137,7 @@ module issue_read_operands
   logic        branch_valid_q;
   logic        cvxif_valid_q;
   logic [31:0] cvxif_off_instr_q;
+  logic        clb_valid_q;
 
   logic [TRANS_ID_BITS-1:0] trans_id_n, trans_id_q;
   fu_op operator_n, operator_q;  // operation to perform
@@ -167,6 +172,7 @@ module issue_read_operands
   assign fpu_rm_o            = fpu_rm_q;
   assign cvxif_valid_o       = CVA6Cfg.CvxifEn ? cvxif_valid_q : '0;
   assign cvxif_off_instr_o   = CVA6Cfg.CvxifEn ? cvxif_off_instr_q : '0;
+  assign clb_valid_o         = clb_valid_q;
   assign stall_issue_o       = stall;
   assign tinst_o             = CVA6Cfg.RVH ? tinst_q : '0;
   // ---------------
@@ -181,6 +187,7 @@ module issue_read_operands
       ALU, CTRL_FLOW, CSR, MULT: fu_busy = ~flu_ready_i;
       LOAD, STORE: fu_busy = ~lsu_ready_i;
       CVXIF: fu_busy = ~cvxif_ready_i;
+      CLB: fu_busy = ~clb_ready_i;
       default: begin
         if (CVA6Cfg.FpPresent && (issue_instr_i.fu == FPU || issue_instr_i.fu == FPU_VEC)) begin
           fu_busy = ~fpu_ready_i;
@@ -332,6 +339,7 @@ module issue_read_operands
       fpu_rm_q       <= 3'b0;
       csr_valid_q    <= 1'b0;
       branch_valid_q <= 1'b0;
+      clb_valid_q    <= 1'b0;
     end else begin
       alu_valid_q    <= 1'b0;
       lsu_valid_q    <= 1'b0;
@@ -341,6 +349,7 @@ module issue_read_operands
       fpu_rm_q       <= 3'b0;
       csr_valid_q    <= 1'b0;
       branch_valid_q <= 1'b0;
+      clb_valid_q    <= 1'b0;
       // Exception pass through:
       // If an exception has occurred simply pass it through
       // we do not want to issue this instruction
@@ -360,6 +369,9 @@ module issue_read_operands
           end
           CSR: begin
             csr_valid_q <= 1'b1;
+          end
+          CLB: begin
+            clb_valid_q <= 1'b1;
           end
           default: begin
             if (issue_instr_i.fu == FPU && CVA6Cfg.FpPresent) begin
@@ -383,6 +395,7 @@ module issue_read_operands
         fpu_valid_q    <= 1'b0;
         csr_valid_q    <= 1'b0;
         branch_valid_q <= 1'b0;
+        clb_valid_q    <= 1'b0;
       end
     end
   end
@@ -641,5 +654,4 @@ module issue_read_operands
 
   //pragma translate_on
 endmodule
-
 

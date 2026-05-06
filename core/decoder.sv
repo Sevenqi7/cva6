@@ -21,8 +21,10 @@
 
 module decoder
   import ariane_pkg::*;
+  import s3k_clb_pkg::*;
 #(
-    parameter config_pkg::cva6_cfg_t CVA6Cfg = config_pkg::cva6_cfg_empty
+    parameter config_pkg::cva6_cfg_t CVA6Cfg = config_pkg::cva6_cfg_empty,
+    parameter bit S3KClbEn = 1'b0
 ) (
     // Debug (async) request - SUBSYSTEM
     input logic debug_req_i,
@@ -94,6 +96,21 @@ module decoder
   logic check_fprm;
   riscv::instruction_t instr;
   assign instr = riscv::instruction_t'(instruction_i);
+  logic is_s3k_clb_custom;
+
+  assign is_s3k_clb_custom = S3KClbEn && is_clb_custom_instr(instruction_i);
+
+  function automatic fu_op decode_s3k_clb_op(input logic [2:0] funct3);
+    unique case (funct3)
+      FunctMclbFill:    decode_s3k_clb_op = CLB_M_FILL;
+      FunctMclbFlush:   decode_s3k_clb_op = CLB_M_FLUSH;
+      FunctMclbRead:    decode_s3k_clb_op = CLB_M_READ;
+      FunctMclbInvalid: decode_s3k_clb_op = CLB_M_INVALID;
+      FunctUclbGet:     decode_s3k_clb_op = CLB_U_GET;
+      FunctUclbDelete:  decode_s3k_clb_op = CLB_U_DELETE;
+      default:          decode_s3k_clb_op = ADD;
+    endcase
+  endfunction
   // transformed instruction
   riscv::xlen_t                                                        tinst;
   // --------------------
@@ -1379,12 +1396,22 @@ module decoder
         // Custom instructions
         // FENCE.T
         riscv::OpcodeCustom0: begin
-          instruction_o.fu  = NONE;
-          instruction_o.rs1 = '0;
-          instruction_o.rs2 = '0;
-          instruction_o.rd  = '0;
-          imm_select        = UIMM;
-          instruction_o.op  = ariane_pkg::FENCE_T;
+          if (is_s3k_clb_custom) begin
+            instruction_o.fu       = CLB;
+            instruction_o.rs1[4:0] = instr.rtype.rs1;
+            instruction_o.rs2[4:0] = instr.rtype.rs2;
+            instruction_o.rd[4:0]  = clb_instr_has_writeback(instr.rtype.funct3) ?
+                                     instr.rtype.rd : 5'b0;
+            instruction_o.op       = decode_s3k_clb_op(instr.rtype.funct3);
+            imm_select             = NOIMM;
+          end else begin
+            instruction_o.fu  = NONE;
+            instruction_o.rs1 = '0;
+            instruction_o.rs2 = '0;
+            instruction_o.rd  = '0;
+            imm_select        = UIMM;
+            instruction_o.op  = ariane_pkg::FENCE_T;
+          end
         end
 
         default: illegal_instr = 1'b1;
@@ -1476,6 +1503,11 @@ module decoder
         instruction_o.use_imm = 1'b0;
       end
     endcase
+
+    if (instruction_o.fu == CLB) begin
+      instruction_o.result  = {{riscv::XLEN - 10{1'b0}}, instr.rtype.rs1, instr.rtype.rd};
+      instruction_o.use_imm = 1'b0;
+    end
 
     if (CVA6Cfg.EnableAccelerator) begin
       if (is_accel) begin

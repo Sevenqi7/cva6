@@ -15,10 +15,12 @@
 
 module load_store_unit
   import ariane_pkg::*;
+  import s3k_clb_pkg::*;
 #(
     parameter config_pkg::cva6_cfg_t CVA6Cfg = config_pkg::cva6_cfg_empty,
     parameter int unsigned ASID_WIDTH = 1,
-    parameter int unsigned VMID_WIDTH = 1
+    parameter int unsigned VMID_WIDTH = 1,
+    parameter bit S3KClbEn = 1'b0
 ) (
     // Subsystem Clock - SUBSYSTEM
     input logic clk_i,
@@ -85,6 +87,14 @@ module load_store_unit
     input  riscv::priv_lvl_t                    ld_st_priv_lvl_i,
     input  logic                                ld_st_v_i,               // From CSR register file
     output logic                                csr_hs_ld_st_inst_o,
+    input  logic                                s3k_clb_enabled_i,
+    output logic                                s3k_clb_access_valid_o,
+    output logic [63:0]                         s3k_clb_access_addr_o,
+    output logic [1:0]                          s3k_clb_access_size_o,
+    output logic                                s3k_clb_access_write_o,
+    output logic [15:0]                         s3k_clb_access_pid_o,
+    input  logic                                s3k_clb_access_hit_i,
+    input  logic                                s3k_clb_access_perm_ok_i,
     // Supervisor User Memory - CSR_REGFILE
     input  logic                                sum_i,
     input  logic                                vs_sum_i,                // From CSR register file
@@ -147,6 +157,8 @@ module load_store_unit
 
   logic                           pop_st;
   logic                           pop_ld;
+  logic                           pop_st_unit;
+  logic                           pop_ld_unit;
 
   // ------------------------------
   // Address Generation Unit (AGU)
@@ -162,6 +174,12 @@ module load_store_unit
   // we work with SV39 or SV32, so if VM is enabled, check that all bits [XLEN-1:38] or [XLEN-1:31] are equal
   assign overflow = (riscv::IS_XLEN64 && (!((&vaddr_xlen[riscv::XLEN-1:riscv::SV-1]) == 1'b1 || (|vaddr_xlen[riscv::XLEN-1:riscv::SV-1]) == 1'b0)));
   assign g_overflow = (CVA6Cfg.RVH) ? !((|vaddr_xlen[riscv::XLEN-1:riscv::SVX]) == 1'b0) : 1'b0;
+
+  if (ASID_WIDTH >= 16) begin : gen_s3k_clb_full_pid
+    assign s3k_clb_pid = asid_i[15:0];
+  end else begin : gen_s3k_clb_narrow_pid
+    assign s3k_clb_pid = {{(16 - ASID_WIDTH){1'b0}}, asid_i};
+  end
 
   logic                   st_valid_i;
   logic                   ld_valid_i;
@@ -185,18 +203,34 @@ module load_store_unit
   exception_t                       mmu_exception;
   logic                             dtlb_hit;
   logic         [  riscv::PPNW-1:0] dtlb_ppn;
+  logic         [             15:0] s3k_clb_pid;
+  logic                             s3k_clb_access_fault;
+  logic                             s3k_clb_load_fault;
+  logic                             s3k_clb_store_fault;
+  logic                             s3k_clb_load_fault_fire;
+  logic                             s3k_clb_store_fault_fire;
+  exception_t                       s3k_clb_exception;
 
   logic                             ld_valid;
+  logic                             ld_valid_unit;
   logic         [TRANS_ID_BITS-1:0] ld_trans_id;
+  logic         [TRANS_ID_BITS-1:0] ld_trans_id_unit;
   riscv::xlen_t                     ld_result;
+  riscv::xlen_t                     ld_result_unit;
+  exception_t                       ld_ex_unit;
   logic                             st_valid;
+  logic                             st_valid_unit;
   logic         [TRANS_ID_BITS-1:0] st_trans_id;
+  logic         [TRANS_ID_BITS-1:0] st_trans_id_unit;
   riscv::xlen_t                     st_result;
+  riscv::xlen_t                     st_result_unit;
+  exception_t                       st_ex_unit;
 
   logic         [             11:0] page_offset;
   logic                             page_offset_matches;
 
   exception_t                       misaligned_exception;
+  exception_t                       lsu_exception;
   exception_t                       ld_ex;
   exception_t                       st_ex;
 
@@ -214,7 +248,7 @@ module load_store_unit
         .VMID_WIDTH       (VMID_WIDTH)
     ) i_cva6_mmu (
         // misaligned bypass
-        .misaligned_ex_i(misaligned_exception),
+        .misaligned_ex_i(lsu_exception),
         .lsu_is_store_i (st_translation_req),
         .lsu_req_i      (translation_req),
         .lsu_vaddr_i    (mmu_vaddr),
@@ -249,7 +283,7 @@ module load_store_unit
         .ASID_WIDTH       (ASID_WIDTH)
     ) i_cva6_mmu (
         // misaligned bypass
-        .misaligned_ex_i(misaligned_exception),
+        .misaligned_ex_i(lsu_exception),
         .lsu_is_store_i (st_translation_req),
         .lsu_req_i      (translation_req),
         .lsu_vaddr_i    (mmu_vaddr),
@@ -278,7 +312,7 @@ module load_store_unit
         .ASID_WIDTH       (ASID_WIDTH)
     ) i_cva6_mmu (
         // misaligned bypass
-        .misaligned_ex_i(misaligned_exception),
+        .misaligned_ex_i(lsu_exception),
         .lsu_is_store_i (st_translation_req),
         .lsu_req_i      (translation_req),
         .lsu_vaddr_i    (mmu_vaddr),
@@ -336,7 +370,7 @@ module load_store_unit
       end else begin
         mmu_paddr         <= mmu_vaddr_plen;
         translation_valid <= translation_req;
-        mmu_exception     <= misaligned_exception;
+        mmu_exception     <= lsu_exception;
       end
     end
   end
@@ -358,15 +392,15 @@ module load_store_unit
 
       .valid_i   (st_valid_i),
       .lsu_ctrl_i(lsu_ctrl),
-      .pop_st_o  (pop_st),
+      .pop_st_o  (pop_st_unit),
       .commit_i,
       .commit_ready_o,
       .amo_valid_commit_i,
 
-      .valid_o              (st_valid),
-      .trans_id_o           (st_trans_id),
-      .result_o             (st_result),
-      .ex_o                 (st_ex),
+      .valid_o              (st_valid_unit),
+      .trans_id_o           (st_trans_id_unit),
+      .result_o             (st_result_unit),
+      .ex_o                 (st_ex_unit),
       // MMU port
       .translation_req_o    (st_translation_req),
       .vaddr_o              (st_vaddr),
@@ -396,12 +430,12 @@ module load_store_unit
   ) i_load_unit (
       .valid_i   (ld_valid_i),
       .lsu_ctrl_i(lsu_ctrl),
-      .pop_ld_o  (pop_ld),
+      .pop_ld_o  (pop_ld_unit),
 
-      .valid_o              (ld_valid),
-      .trans_id_o           (ld_trans_id),
-      .result_o             (ld_result),
-      .ex_o                 (ld_ex),
+      .valid_o              (ld_valid_unit),
+      .trans_id_o           (ld_trans_id_unit),
+      .result_o             (ld_result_unit),
+      .ex_o                 (ld_ex_unit),
       // MMU port
       .translation_req_o    (ld_translation_req),
       .vaddr_o              (ld_vaddr),
@@ -423,6 +457,24 @@ module load_store_unit
       .commit_tran_id_i,
       .*
   );
+
+  assign s3k_clb_load_fault       = s3k_clb_access_fault && (lsu_ctrl.fu == LOAD);
+  assign s3k_clb_store_fault      = s3k_clb_access_fault && (lsu_ctrl.fu == STORE);
+  assign s3k_clb_load_fault_fire  = s3k_clb_load_fault && !ld_valid_unit;
+  assign s3k_clb_store_fault_fire = s3k_clb_store_fault && !st_valid_unit;
+
+  assign pop_ld = pop_ld_unit || s3k_clb_load_fault_fire;
+  assign pop_st = pop_st_unit || s3k_clb_store_fault_fire;
+
+  assign ld_valid    = ld_valid_unit || s3k_clb_load_fault_fire;
+  assign ld_trans_id = s3k_clb_load_fault_fire ? lsu_ctrl.trans_id : ld_trans_id_unit;
+  assign ld_result   = s3k_clb_load_fault_fire ? '0 : ld_result_unit;
+  assign ld_ex       = s3k_clb_load_fault_fire ? s3k_clb_exception : ld_ex_unit;
+
+  assign st_valid    = st_valid_unit || s3k_clb_store_fault_fire;
+  assign st_trans_id = s3k_clb_store_fault_fire ? lsu_ctrl.trans_id : st_trans_id_unit;
+  assign st_result   = s3k_clb_store_fault_fire ? '0 : st_result_unit;
+  assign st_ex       = s3k_clb_store_fault_fire ? s3k_clb_exception : st_ex_unit;
 
   // ----------------------------
   // Output Pipeline Register
@@ -467,7 +519,7 @@ module load_store_unit
     unique case (lsu_ctrl.fu)
       // all loads go here
       LOAD: begin
-        ld_valid_i      = lsu_ctrl.valid;
+        ld_valid_i      = lsu_ctrl.valid && !s3k_clb_load_fault;
         translation_req = ld_translation_req;
         mmu_vaddr       = ld_vaddr;
         if (CVA6Cfg.RVH) begin
@@ -478,7 +530,7 @@ module load_store_unit
       end
       // all stores go here
       STORE: begin
-        st_valid_i      = lsu_ctrl.valid;
+        st_valid_i      = lsu_ctrl.valid && !s3k_clb_store_fault;
         translation_req = st_translation_req;
         mmu_vaddr       = st_vaddr;
         if (CVA6Cfg.RVH) begin
@@ -529,6 +581,44 @@ module load_store_unit
     assign be_i = be_gen(vaddr_i[2:0], extract_transfer_size(fu_data_i.operation));
   end else begin : gen_4b_be
     assign be_i = be_gen_32(vaddr_i[1:0], extract_transfer_size(fu_data_i.operation));
+  end
+
+  assign s3k_clb_access_valid_o = S3KClbEn &&
+                                  s3k_clb_enabled_i &&
+                                  (ld_st_priv_lvl_i == riscv::PRIV_LVL_U) &&
+                                  lsu_ctrl.valid &&
+                                  ((lsu_ctrl.fu == LOAD) || (lsu_ctrl.fu == STORE));
+  assign s3k_clb_access_size_o  = extract_transfer_size(lsu_ctrl.operation);
+  assign s3k_clb_access_write_o = (lsu_ctrl.fu == STORE);
+  assign s3k_clb_access_pid_o   = s3k_clb_pid;
+  assign s3k_clb_access_fault   = s3k_clb_access_valid_o &&
+                                  (!s3k_clb_access_hit_i || !s3k_clb_access_perm_ok_i);
+
+  always_comb begin : s3k_clb_access_addr
+    s3k_clb_access_addr_o = '0;
+    s3k_clb_access_addr_o[riscv::VLEN-1:0] = lsu_ctrl.vaddr;
+  end
+
+  // Generate a precise trap for CLB access-control failures before the request
+  // reaches the load or store unit. A CLB miss follows the load/store trap-value
+  // convention: tval carries the faulting effective address and is written into
+  // mtval/stval by the CSR regfile when the exception commits.
+  always_comb begin : s3k_clb_exception_gen
+    s3k_clb_exception = '0;
+    if (s3k_clb_access_fault) begin
+      s3k_clb_exception.valid = 1'b1;
+      if (!s3k_clb_access_hit_i) begin
+        s3k_clb_exception.cause = {{riscv::XLEN - 6{1'b0}}, ClbMissCause};
+      end else if (lsu_ctrl.fu == LOAD) begin
+        s3k_clb_exception.cause = riscv::LD_ACCESS_FAULT;
+      end else begin
+        s3k_clb_exception.cause = riscv::ST_ACCESS_FAULT;
+      end
+      if (CVA6Cfg.TvalEn)
+        s3k_clb_exception.tval = {{riscv::XLEN - riscv::VLEN{1'b0}}, lsu_ctrl.vaddr};
+      s3k_clb_exception.tinst = lsu_ctrl.tinst;
+      s3k_clb_exception.gva   = ld_st_v_i;
+    end
   end
 
   // ------------------------
@@ -645,6 +735,11 @@ module load_store_unit
         misaligned_exception.gva   = ld_st_v_i;
       end
     end
+
+  end
+
+  always_comb begin : lsu_exception_select
+    lsu_exception = misaligned_exception;
   end
 
   // ------------------
@@ -684,4 +779,3 @@ module load_store_unit
   assign rvfi_lsu_ctrl_o = lsu_ctrl;
 
 endmodule
-

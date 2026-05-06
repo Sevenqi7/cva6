@@ -93,6 +93,8 @@ module scoreboard #(
     input logic [CVA6Cfg.NrWbPorts-1:0] wt_valid_i,
     // Cvxif we for writeback - TO_BE_COMPLETED
     input logic x_we_i,
+    // S3K CLB write enable for writeback - TO_BE_COMPLETED
+    input logic clb_we_i,
 
     // TO_BE_COMPLETED - RVFI
     output logic [ariane_pkg::TRANS_ID_BITS-1:0] rvfi_issue_pointer_o,
@@ -188,7 +190,8 @@ module scoreboard #(
         if (CVA6Cfg.DebugEn) begin
           mem_n[trans_id_i[i]].sbe.bp.predict_address = resolved_branch_i.target_address;
         end
-        if (mem_n[trans_id_i[i]].sbe.fu == ariane_pkg::CVXIF && ~x_we_i) begin
+        if ((mem_n[trans_id_i[i]].sbe.fu == ariane_pkg::CVXIF && ~x_we_i) ||
+            (mem_n[trans_id_i[i]].sbe.fu == ariane_pkg::CLB && ~clb_we_i)) begin
           mem_n[trans_id_i[i]].sbe.rd = 5'b0;
         end
         // write the exception back if it is valid

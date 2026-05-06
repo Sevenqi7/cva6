@@ -273,7 +273,8 @@ package ariane_pkg;
     FPU,        // 7
     FPU_VEC,    // 8
     CVXIF,      // 9
-    ACCEL       // 10
+    ACCEL,      // 10
+    CLB         // 11
   } fu_t;
 
   localparam EXC_OFF_RST = 8'h80;
@@ -532,6 +533,13 @@ package ariane_pkg;
     VFCPKCD_D,
     // Offload Instructions to be directed into cv_x_if
     OFFLOAD,
+    // S3K CLB custom instructions
+    CLB_M_FILL,
+    CLB_M_FLUSH,
+    CLB_M_READ,
+    CLB_M_INVALID,
+    CLB_U_GET,
+    CLB_U_DELETE,
     // Or-Combine and REV8
     ORCB,
     REV8,

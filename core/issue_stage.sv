@@ -87,6 +87,10 @@ module issue_stage
     input logic x_issue_ready_i,
     // CVXIF offloader instruction value - EX_STAGE
     output logic [31:0] x_off_instr_o,
+    // S3K CLB FU is valid - EX_STAGE
+    output logic clb_valid_o,
+    // S3K CLB FU is ready - EX_STAGE
+    input logic clb_ready_i,
     // Issue scoreboard entry - ACC_DISPATCHER
     output scoreboard_entry_t issue_instr_o,
     // TO_BE_COMPLETED - ACC_DISPATCHER
@@ -103,6 +107,8 @@ module issue_stage
     input logic [CVA6Cfg.NrWbPorts-1:0] wt_valid_i,
     // CVXIF write enable - EX_STAGE
     input logic x_we_i,
+    // S3K CLB write enable - EX_STAGE
+    input logic clb_we_i,
     // TO_BE_COMPLETED - EX_STAGE
     input logic [CVA6Cfg.NrCommitPorts-1:0][4:0] waddr_i,
     // TO_BE_COMPLETED - EX_STAGE
@@ -226,6 +232,8 @@ module issue_stage
       .cvxif_valid_o      (x_issue_valid_o),
       .cvxif_ready_i      (x_issue_ready_i),
       .cvxif_off_instr_o  (x_off_instr_o),
+      .clb_valid_o        (clb_valid_o),
+      .clb_ready_i        (clb_ready_i),
       .mult_valid_o       (mult_valid_o),
       .rs1_forwarding_o   (rs1_forwarding_xlen),
       .rs2_forwarding_o   (rs2_forwarding_xlen),

@@ -19,7 +19,8 @@ module csr_regfile
     parameter config_pkg::cva6_cfg_t CVA6Cfg        = config_pkg::cva6_cfg_empty,
     parameter int                    AsidWidth      = 1,
     parameter int                    VmidWidth      = 1,
-    parameter int unsigned           MHPMCounterNum = 6
+    parameter int unsigned           MHPMCounterNum = 6,
+    parameter bit                    S3KClbEn       = 1'b0
 ) (
     // Subsystem Clock - SUBSYSTEM
     input logic clk_i,
@@ -181,6 +182,19 @@ module csr_regfile
     output riscv::pmpcfg_t [15:0] pmpcfg_o,
     // PMP addresses - ACC_DISPATCHER
     output logic [15:0][riscv::PLEN-3:0] pmpaddr_o,
+    // S3K CLB configuration and current frame registers - CLB
+    output logic s3k_clb_enabled_o,
+    output logic [riscv::XLEN-1:0] s3k_ctable_base_o,
+    output logic [riscv::XLEN-1:0] s3k_setup_base_o,
+    output logic [riscv::XLEN-1:0] s3k_setup_limit_o,
+    output logic [31:0] s3k_setup_meta_o,
+    output logic [riscv::XLEN-1:0] s3k_cfr_base_o,
+    output logic [riscv::XLEN-1:0] s3k_cfr_limit_o,
+    output logic [31:0] s3k_cfr_meta_o,
+    input logic s3k_cfr_we_i,
+    input logic [riscv::XLEN-1:0] s3k_cfr_base_i,
+    input logic [riscv::XLEN-1:0] s3k_cfr_limit_i,
+    input logic [31:0] s3k_cfr_meta_i,
     // TO_BE_COMPLETED - PERF_COUNTERS
     output logic [31:0] mcountinhibit_o
 );
@@ -191,6 +205,7 @@ module csr_regfile
   riscv::xlen_t csr_wdata, csr_rdata;
   riscv::priv_lvl_t trap_to_priv_lvl;
   logic             trap_to_v;
+  logic             ex_is_debug_request;
   // register for enabling load store address translation, this is critical, hence the register
   logic en_ld_st_translation_d, en_ld_st_translation_q;
   logic en_ld_st_g_translation_d, en_ld_st_g_translation_q;
@@ -217,6 +232,15 @@ module csr_regfile
   // we are in debug
   logic debug_mode_q, debug_mode_d;
   logic mtvec_rst_load_q;  // used to determine whether we came out of reset
+
+  localparam logic [11:0] S3K_CSR_MCLB_CTL         = 12'h7c0;
+  localparam logic [11:0] S3K_CSR_MCTABLE_BASE     = 12'h7c1;
+  localparam logic [11:0] S3K_CSR_MCLB_SETUP_BASE  = 12'h7c2;
+  localparam logic [11:0] S3K_CSR_MCLB_SETUP_LIMIT = 12'h7c3;
+  localparam logic [11:0] S3K_CSR_MCLB_SETUP_META  = 12'h7c4;
+  localparam logic [11:0] S3K_CSR_UCLB_CFR_BASE    = 12'hcc0;
+  localparam logic [11:0] S3K_CSR_UCLB_CFR_LIMIT   = 12'hcc1;
+  localparam logic [11:0] S3K_CSR_UCLB_CFR_META    = 12'hcc2;
 
   riscv::xlen_t dpc_q, dpc_d;
   riscv::xlen_t dscratch0_q, dscratch0_d;
@@ -264,6 +288,14 @@ module csr_regfile
   riscv::xlen_t fence_t_pad_q, fence_t_pad_d;
   riscv::xlen_t fence_t_ceil_q, fence_t_ceil_d;
   riscv::xlen_t acc_cons_q, acc_cons_d;
+  logic s3k_clb_enabled_q, s3k_clb_enabled_d;
+  riscv::xlen_t s3k_ctable_base_q, s3k_ctable_base_d;
+  riscv::xlen_t s3k_setup_base_q, s3k_setup_base_d;
+  riscv::xlen_t s3k_setup_limit_q, s3k_setup_limit_d;
+  logic [31:0] s3k_setup_meta_q, s3k_setup_meta_d;
+  riscv::xlen_t s3k_cfr_base_q, s3k_cfr_base_d;
+  riscv::xlen_t s3k_cfr_limit_q, s3k_cfr_limit_d;
+  logic [31:0] s3k_cfr_meta_q, s3k_cfr_meta_d;
 
   logic wfi_d, wfi_q;
 
@@ -795,18 +827,44 @@ module csr_regfile
         if (riscv::XLEN == 32) csr_rdata = perf_data_i;
         else read_access_exception = 1'b1;
 
-        // custom (non RISC-V) cache control
-        riscv::CSR_DCACHE: csr_rdata = dcache_q;
-        riscv::CSR_ICACHE: csr_rdata = icache_q;
-        riscv::CSR_FENCE_T_PAD: csr_rdata = fence_t_pad_q;
-        riscv::CSR_FENCE_T_CEIL: csr_rdata = fence_t_ceil_q;
+        // custom (non RISC-V) cache control, reused by S3K CLB when enabled
+        riscv::CSR_ICACHE: begin
+          if (S3KClbEn) csr_rdata = {{riscv::XLEN - 1{1'b0}}, s3k_clb_enabled_q};
+          else csr_rdata = icache_q;
+        end
+        riscv::CSR_DCACHE: begin
+          if (S3KClbEn) csr_rdata = s3k_ctable_base_q;
+          else csr_rdata = dcache_q;
+        end
+        riscv::CSR_FENCE_T_PAD: begin
+          if (S3KClbEn) csr_rdata = s3k_setup_limit_q;
+          else csr_rdata = fence_t_pad_q;
+        end
+        riscv::CSR_FENCE_T_CEIL: begin
+          if (S3KClbEn) csr_rdata = {{riscv::XLEN - 32{1'b0}}, s3k_setup_meta_q};
+          else csr_rdata = fence_t_ceil_q;
+        end
         // custom (non RISC-V) accelerator memory consistency mode
         riscv::CSR_ACC_CONS: begin
-          if (CVA6Cfg.EnableAccelerator) begin
+          if (S3KClbEn) begin
+            csr_rdata = s3k_setup_base_q;
+          end else if (CVA6Cfg.EnableAccelerator) begin
             csr_rdata = acc_cons_q;
           end else begin
             read_access_exception = 1'b1;
           end
+        end
+        S3K_CSR_UCLB_CFR_BASE: begin
+          if (S3KClbEn) csr_rdata = s3k_cfr_base_q;
+          else read_access_exception = 1'b1;
+        end
+        S3K_CSR_UCLB_CFR_LIMIT: begin
+          if (S3KClbEn) csr_rdata = s3k_cfr_limit_q;
+          else read_access_exception = 1'b1;
+        end
+        S3K_CSR_UCLB_CFR_META: begin
+          if (S3KClbEn) csr_rdata = {{riscv::XLEN - 32{1'b0}}, s3k_cfr_meta_q};
+          else read_access_exception = 1'b1;
         end
         // PMPs
         riscv::CSR_PMPCFG0: csr_rdata = pmpcfg_q[riscv::XLEN/8-1:0];
@@ -940,6 +998,14 @@ module csr_regfile
       fence_t_ceil_q[63:32],
       (fence_t_ceil_i > fence_t_ceil_q[31:0]) ? fence_t_ceil_i : fence_t_ceil_q[31:0]
     };
+    s3k_clb_enabled_d = s3k_clb_enabled_q;
+    s3k_ctable_base_d = s3k_ctable_base_q;
+    s3k_setup_base_d  = s3k_setup_base_q;
+    s3k_setup_limit_d = s3k_setup_limit_q;
+    s3k_setup_meta_d  = s3k_setup_meta_q;
+    s3k_cfr_base_d    = s3k_cfr_base_q;
+    s3k_cfr_limit_d   = s3k_cfr_limit_q;
+    s3k_cfr_meta_d    = s3k_cfr_meta_q;
 
     vsstatus_d = vsstatus_q;
     vstvec_d = vstvec_q;
@@ -1583,16 +1649,42 @@ module csr_regfile
           else update_access_exception = 1'b1;
         end
 
-        riscv::CSR_DCACHE: dcache_d = {{riscv::XLEN - 1{1'b0}}, csr_wdata[0]};  // enable bit
-        riscv::CSR_ICACHE: icache_d = {{riscv::XLEN - 1{1'b0}}, csr_wdata[0]};  // enable bit
-        riscv::CSR_FENCE_T_PAD: fence_t_pad_d = {{riscv::XLEN - 32{1'b0}}, csr_wdata[31:0]};
-        riscv::CSR_FENCE_T_CEIL: fence_t_ceil_d = {{riscv::XLEN - 31{1'b0}}, csr_wdata[32:0]};
+        riscv::CSR_ICACHE: begin
+          if (S3KClbEn) s3k_clb_enabled_d = csr_wdata[0];
+          else icache_d = {{riscv::XLEN - 1{1'b0}}, csr_wdata[0]};  // enable bit
+        end
+        riscv::CSR_DCACHE: begin
+          if (S3KClbEn) s3k_ctable_base_d = csr_wdata;
+          else dcache_d = {{riscv::XLEN - 1{1'b0}}, csr_wdata[0]};  // enable bit
+        end
+        riscv::CSR_FENCE_T_PAD: begin
+          if (S3KClbEn) s3k_setup_limit_d = csr_wdata;
+          else fence_t_pad_d = {{riscv::XLEN - 32{1'b0}}, csr_wdata[31:0]};
+        end
+        riscv::CSR_FENCE_T_CEIL: begin
+          if (S3KClbEn) s3k_setup_meta_d = csr_wdata[31:0];
+          else fence_t_ceil_d = {{riscv::XLEN - 31{1'b0}}, csr_wdata[32:0]};
+        end
         riscv::CSR_ACC_CONS: begin
-          if (CVA6Cfg.EnableAccelerator) begin
+          if (S3KClbEn) begin
+            s3k_setup_base_d = csr_wdata;
+          end else if (CVA6Cfg.EnableAccelerator) begin
             acc_cons_d = {{riscv::XLEN - 1{1'b0}}, csr_wdata[0]};  // enable bit
           end else begin
             update_access_exception = 1'b1;
           end
+        end
+        S3K_CSR_UCLB_CFR_BASE: begin
+          if (S3KClbEn && (priv_lvl_o != riscv::PRIV_LVL_U)) s3k_cfr_base_d = csr_wdata;
+          else update_access_exception = 1'b1;
+        end
+        S3K_CSR_UCLB_CFR_LIMIT: begin
+          if (S3KClbEn && (priv_lvl_o != riscv::PRIV_LVL_U)) s3k_cfr_limit_d = csr_wdata;
+          else update_access_exception = 1'b1;
+        end
+        S3K_CSR_UCLB_CFR_META: begin
+          if (S3KClbEn && (priv_lvl_o != riscv::PRIV_LVL_U)) s3k_cfr_meta_d = csr_wdata[31:0];
+          else update_access_exception = 1'b1;
         end
         // PMP locked logic
         // 1. refuse to update any locked entry
@@ -1645,6 +1737,12 @@ module csr_regfile
         end
         default: update_access_exception = 1'b1;
       endcase
+    end
+
+    if (S3KClbEn && s3k_cfr_we_i) begin
+      s3k_cfr_base_d  = s3k_cfr_base_i;
+      s3k_cfr_limit_d = s3k_cfr_limit_i;
+      s3k_cfr_meta_d  = s3k_cfr_meta_i;
     end
 
     mstatus_d.sxl = riscv::XLEN_64;
@@ -1711,7 +1809,7 @@ module csr_regfile
     trap_to_v = 1'b0;
     // Exception is taken and we are not in debug mode
     // exceptions in debug mode don't update any fields
-    if ((CVA6Cfg.DebugEn && !debug_mode_q && ex_i.cause != riscv::DEBUG_REQUEST && ex_i.valid) || (!CVA6Cfg.DebugEn && ex_i.valid)) begin
+    if ((CVA6Cfg.DebugEn && !debug_mode_q && !ex_is_debug_request && ex_i.valid) || (!CVA6Cfg.DebugEn && ex_i.valid)) begin
       // do not flush, flush is reserved for CSR writes with side effects
       flush_o = 1'b0;
       // figure out where to trap to
@@ -1918,7 +2016,7 @@ module csr_regfile
       end
 
       // we've got a debug request
-      if (CVA6Cfg.DebugEn && ex_i.valid && ex_i.cause == riscv::DEBUG_REQUEST) begin
+      if (ex_is_debug_request) begin
         dcsr_d.prv = priv_lvl_o;
         dcsr_d.v = (!CVA6Cfg.RVH) ? 1'b0 : v_q;
         // save the PC
@@ -2349,6 +2447,11 @@ module csr_regfile
     endcase
   end
 
+  assign ex_is_debug_request = CVA6Cfg.DebugEn &&
+                               ex_i.valid &&
+                               (ex_i.cause == riscv::DEBUG_REQUEST) &&
+                               (!S3KClbEn || debug_req_i);
+
   // in debug mode we execute with privilege level M
   assign priv_lvl_o = (CVA6Cfg.DebugEn && debug_mode_q) ? riscv::PRIV_LVL_M : priv_lvl_q;
   assign v_o = CVA6Cfg.RVH ? v_q : 1'b0;
@@ -2399,6 +2502,14 @@ module csr_regfile
   assign acc_cons_en_o = CVA6Cfg.EnableAccelerator ? acc_cons_q[0] : 1'b0;
   assign fence_t_pad_o = fence_t_pad_q[31:0];
   assign fence_t_src_sel_o = fence_t_ceil_q[32];
+  assign s3k_clb_enabled_o = s3k_clb_enabled_q;
+  assign s3k_ctable_base_o = s3k_ctable_base_q;
+  assign s3k_setup_base_o  = s3k_setup_base_q;
+  assign s3k_setup_limit_o = s3k_setup_limit_q;
+  assign s3k_setup_meta_o  = s3k_setup_meta_q;
+  assign s3k_cfr_base_o    = s3k_cfr_base_q;
+  assign s3k_cfr_limit_o   = s3k_cfr_limit_q;
+  assign s3k_cfr_meta_o    = s3k_cfr_meta_q;
 
   // determine if mprv needs to be considered if in debug mode
   assign mprv = (CVA6Cfg.DebugEn && debug_mode_q && !dcsr_q.mprven) ? 1'b0 : mstatus_q.mprv;
@@ -2444,6 +2555,14 @@ module csr_regfile
       acc_cons_q       <= {{riscv::XLEN - 1{1'b0}}, CVA6Cfg.EnableAccelerator};
       fence_t_pad_q    <= {riscv::XLEN{1'b0}};
       fence_t_ceil_q   <= {riscv::XLEN{1'b0}};
+      s3k_clb_enabled_q <= 1'b0;
+      s3k_ctable_base_q <= {riscv::XLEN{1'b0}};
+      s3k_setup_base_q  <= {riscv::XLEN{1'b0}};
+      s3k_setup_limit_q <= {riscv::XLEN{1'b0}};
+      s3k_setup_meta_q  <= 32'b0;
+      s3k_cfr_base_q    <= {riscv::XLEN{1'b0}};
+      s3k_cfr_limit_q   <= {riscv::XLEN{1'b0}};
+      s3k_cfr_meta_q    <= 32'b0;
       // supervisor mode registers
       if (CVA6Cfg.RVS) begin
         medeleg_q    <= {riscv::XLEN{1'b0}};
@@ -2529,6 +2648,14 @@ module csr_regfile
       acc_cons_q      <= acc_cons_d;
       fence_t_pad_q   <= fence_t_pad_d;
       fence_t_ceil_q  <= fence_t_ceil_d;
+      s3k_clb_enabled_q <= s3k_clb_enabled_d;
+      s3k_ctable_base_q <= s3k_ctable_base_d;
+      s3k_setup_base_q  <= s3k_setup_base_d;
+      s3k_setup_limit_q <= s3k_setup_limit_d;
+      s3k_setup_meta_q  <= s3k_setup_meta_d;
+      s3k_cfr_base_q    <= s3k_cfr_base_d;
+      s3k_cfr_limit_q   <= s3k_cfr_limit_d;
+      s3k_cfr_meta_q    <= s3k_cfr_meta_d;
       // supervisor mode registers
       if (CVA6Cfg.RVS) begin
         medeleg_q    <= medeleg_d;

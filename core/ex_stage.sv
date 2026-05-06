@@ -16,10 +16,12 @@
 
 module ex_stage
   import ariane_pkg::*;
+  import s3k_clb_pkg::*;
 #(
     parameter config_pkg::cva6_cfg_t CVA6Cfg = config_pkg::cva6_cfg_empty,
     parameter int unsigned ASID_WIDTH = 1,
-    parameter int unsigned VMID_WIDTH = 1
+    parameter int unsigned VMID_WIDTH = 1,
+    parameter bit S3KClbEn = 1'b0
 ) (
     // Subsystem Clock - SUBSYSTEM
     input  logic                                                        clk_i,
@@ -141,6 +143,34 @@ module ex_stage
     output cvxif_pkg::cvxif_req_t                                       cvxif_req_o,
     // CVXIF response - SUBSYSTEM
     input  cvxif_pkg::cvxif_resp_t                                      cvxif_resp_i,
+    // S3K CLB instruction is valid - ISSUE_STAGE
+    input  logic                                                        clb_valid_i,
+    // S3K CLB FU is ready - ISSUE_STAGE
+    output logic                                                        clb_ready_o,
+    // S3K CLB transaction ID - ISSUE_STAGE
+    output logic                   [TRANS_ID_BITS-1:0]                  clb_trans_id_o,
+    // S3K CLB exception - ISSUE_STAGE
+    output exception_t                                                  clb_exception_o,
+    // S3K CLB result - ISSUE_STAGE
+    output riscv::xlen_t                                                clb_result_o,
+    // S3K CLB result valid - ISSUE_STAGE
+    output logic                                                        clb_valid_o,
+    // S3K CLB write enable - ISSUE_STAGE
+    output logic                                                        clb_we_o,
+    // S3K CLB commit information - COMMIT_STAGE
+    input  scoreboard_entry_t                                           clb_commit_instr_i,
+    // S3K CLB waits until prior stores are drained before side effects
+    input  logic                                                        clb_no_st_pending_i,
+    input  logic                   [  riscv::XLEN-1:0]                  s3k_ctable_base_i,
+    input  logic                   [  riscv::XLEN-1:0]                  s3k_setup_base_i,
+    input  logic                   [  riscv::XLEN-1:0]                  s3k_setup_limit_i,
+    input  logic                   [             31:0]                  s3k_setup_meta_i,
+    output logic                                                        s3k_cfr_we_o,
+    output logic                   [  riscv::XLEN-1:0]                  s3k_cfr_base_o,
+    output logic                   [  riscv::XLEN-1:0]                  s3k_cfr_limit_o,
+    output logic                   [             31:0]                  s3k_cfr_meta_o,
+    output dcache_req_i_t                                             s3k_clb_dcache_req_o,
+    input  dcache_req_o_t                                             s3k_clb_dcache_resp_i,
     // accelerate port result is valid - ACC_DISPATCHER
     input  logic                                                        acc_valid_i,
     // Enable virtual memory translation - CSR_REGFILE
@@ -167,6 +197,7 @@ module ex_stage
     input  logic                                                        ld_st_v_i,
     // TO_BE_COMPLETED - CSR_REGFILE
     output logic                                                        csr_hs_ld_st_inst_o,
+    input  logic                                                        s3k_clb_enabled_i,
     // Supervisor user memory - CSR_REGFILE
     input  logic                                                        sum_i,
     // TO_BE_COMPLETED - CSR_REGFILE
@@ -285,7 +316,7 @@ module ex_stage
       .pc_i,
       .is_compressed_instr_i,
       // any functional unit is valid, check that there is no accidental mis-predict
-      .fu_valid_i ( alu_valid_i || lsu_valid_i || csr_valid_i || mult_valid_i || fpu_valid_i || acc_valid_i ) ,
+      .fu_valid_i ( alu_valid_i || lsu_valid_i || csr_valid_i || mult_valid_i || fpu_valid_i || acc_valid_i || clb_valid_i ) ,
       .branch_valid_i,
       .branch_comp_res_i(alu_branch_res),
       .branch_result_o(branch_result),
@@ -392,13 +423,35 @@ module ex_stage
   // Load-Store Unit
   // ----------------
   fu_data_t lsu_data;
+  logic s3k_clb_access_valid;
+  logic [63:0] s3k_clb_access_addr;
+  logic [1:0] s3k_clb_access_size;
+  logic s3k_clb_access_write;
+  logic [15:0] s3k_clb_access_pid;
+  clb_access_req_t s3k_clb_access_req;
+  clb_access_resp_t s3k_clb_access_resp;
+
+  clb_cmd_req_t s3k_clb_cmd_req;
+  logic s3k_clb_cmd_valid;
+  logic s3k_clb_cmd_ready;
+  clb_cmd_resp_t s3k_clb_cmd_resp;
+  logic s3k_clb_cmd_resp_valid;
+  clb_cfr_update_t s3k_clb_cfr_update;
 
   assign lsu_data = lsu_valid_i ? fu_data_i : '0;
+  assign s3k_clb_access_req = '{
+    valid: s3k_clb_access_valid,
+    pid:   s3k_clb_access_pid,
+    addr:  s3k_clb_access_addr,
+    size:  s3k_clb_access_size,
+    write: s3k_clb_access_write
+  };
 
   load_store_unit #(
       .CVA6Cfg   (CVA6Cfg),
       .ASID_WIDTH(ASID_WIDTH),
-      .VMID_WIDTH(VMID_WIDTH)
+      .VMID_WIDTH(VMID_WIDTH),
+      .S3KClbEn  (S3KClbEn)
   ) lsu_i (
       .clk_i,
       .rst_ni,
@@ -430,6 +483,14 @@ module ex_stage
       .ld_st_priv_lvl_i,
       .ld_st_v_i,
       .csr_hs_ld_st_inst_o,
+      .s3k_clb_enabled_i,
+      .s3k_clb_access_valid_o  (s3k_clb_access_valid),
+      .s3k_clb_access_addr_o   (s3k_clb_access_addr),
+      .s3k_clb_access_size_o   (s3k_clb_access_size),
+      .s3k_clb_access_write_o  (s3k_clb_access_write),
+      .s3k_clb_access_pid_o    (s3k_clb_access_pid),
+      .s3k_clb_access_hit_i    (s3k_clb_access_resp.hit),
+      .s3k_clb_access_perm_ok_i(s3k_clb_access_resp.perm_ok),
       .sum_i,
       .vs_sum_i,
       .mxr_i,
@@ -486,10 +547,81 @@ module ex_stage
     );
   end else begin : gen_no_cvxif
     assign cvxif_req_o   = '0;
+    assign x_ready_o     = 1'b0;
     assign x_trans_id_o  = '0;
     assign x_exception_o = '0;
     assign x_result_o    = '0;
     assign x_valid_o     = '0;
+    assign x_we_o        = 1'b0;
+  end
+
+  if (S3KClbEn) begin : gen_s3k_clb
+    fu_data_t clb_data;
+    assign clb_data = clb_valid_i ? fu_data_i : '0;
+
+    s3k_clb_fu #(
+      .AsidWidth( ASID_WIDTH)
+    ) s3k_clb_fu_i (
+      .clk_i,
+      .rst_ni,
+      .flush_i,
+      .fu_data_i       (clb_data),
+      .priv_lvl_i      (priv_lvl_i),
+      .clb_valid_i,
+      .clb_ready_o,
+      .clb_trans_id_o,
+      .clb_result_o,
+      .clb_valid_o,
+      .clb_exception_o,
+      .clb_we_o,
+      .commit_instr_i  (clb_commit_instr_i),
+      .no_st_pending_i (clb_no_st_pending_i),
+      .ctable_base_i   (s3k_ctable_base_i),
+      .setup_base_i    (s3k_setup_base_i),
+      .setup_limit_i   (s3k_setup_limit_i),
+      .setup_meta_i    (s3k_setup_meta_i),
+      .asid_i,
+      .cmd_o           (s3k_clb_cmd_req),
+      .cmd_valid_o     (s3k_clb_cmd_valid),
+      .cmd_ready_i     (s3k_clb_cmd_ready),
+      .cmd_resp_i      (s3k_clb_cmd_resp),
+      .cmd_resp_valid_i(s3k_clb_cmd_resp_valid)
+    );
+
+    s3k_clb_unit #(
+      .NumLines(8)
+    ) s3k_clb_unit_i (
+      .clk_i,
+      .rst_ni,
+      .cmd_i             (s3k_clb_cmd_req),
+      .cmd_valid_i       (s3k_clb_cmd_valid),
+      .cmd_ready_o       (s3k_clb_cmd_ready),
+      .cmd_resp_o        (s3k_clb_cmd_resp),
+      .cmd_resp_valid_o  (s3k_clb_cmd_resp_valid),
+      .cfr_update_o      (s3k_clb_cfr_update),
+      .access_req_i      (s3k_clb_access_req),
+      .access_resp_o     (s3k_clb_access_resp),
+      .dcache_req_o      (s3k_clb_dcache_req_o),
+      .dcache_resp_i     (s3k_clb_dcache_resp_i)
+    );
+
+    assign s3k_cfr_we_o    = s3k_clb_cfr_update.we;
+    assign s3k_cfr_base_o  = s3k_clb_cfr_update.base[riscv::XLEN-1:0];
+    assign s3k_cfr_limit_o = s3k_clb_cfr_update.limit[riscv::XLEN-1:0];
+    assign s3k_cfr_meta_o  = s3k_clb_cfr_update.meta;
+  end else begin : gen_no_s3k_clb
+    assign clb_ready_o = 1'b0;
+    assign clb_trans_id_o = '0;
+    assign clb_exception_o = '0;
+    assign clb_result_o = '0;
+    assign clb_valid_o = 1'b0;
+    assign clb_we_o = 1'b0;
+    assign s3k_cfr_we_o = 1'b0;
+    assign s3k_cfr_base_o = '0;
+    assign s3k_cfr_limit_o = '0;
+    assign s3k_cfr_meta_o = '0;
+    assign s3k_clb_dcache_req_o = '0;
+    assign s3k_clb_access_resp = '0;
   end
 
   if (CVA6Cfg.RVS) begin

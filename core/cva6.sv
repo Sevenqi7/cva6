@@ -19,6 +19,7 @@ module cva6
     // CVA6 config
     parameter config_pkg::cva6_cfg_t CVA6Cfg = cva6_config_pkg::cva6_cfg,
     parameter bit IsRVFI = bit'(cva6_config_pkg::CVA6ConfigRvfiTrace),
+    parameter bit S3KClbEn = bit'(0),
     // RVFI
     parameter type rvfi_probes_t = struct packed {
       logic [TRANS_ID_BITS-1:0]                                               issue_pointer;
@@ -37,7 +38,7 @@ module cva6
       exception_t                                                             ex_commit;
       riscv::priv_lvl_t                                                       priv_lvl;
       lsu_ctrl_t                                                              lsu_ctrl;
-      logic [((CVA6Cfg.CvxifEn || CVA6Cfg.RVV) ? 5 : 4)-1:0][riscv::XLEN-1:0] wbdata;
+      logic [((CVA6Cfg.CvxifEn || CVA6Cfg.RVV || S3KClbEn) ? 5 : 4)-1:0][riscv::XLEN-1:0] wbdata;
       logic [CVA6Cfg.NrCommitPorts-1:0]                                       commit_ack;
       logic [riscv::PLEN-1:0]                                                 mem_paddr;
       logic                                                                   debug_mode;
@@ -166,6 +167,17 @@ module cva6
   CVA6Cfg.XF16ALT ? 16 :  // Xf16alt ext.
   CVA6Cfg.XF8 ? 8 :  // Xf8 ext.
   1;  // Unused in case of no FP
+  initial begin
+    if (S3KClbEn && MMU_PRESENT) begin
+      $fatal(1, "S3K CLB currently reuses the PTW dcache port and requires MMU_PRESENT == 0");
+    end
+    if (S3KClbEn && (DCACHE_TYPE != int'(config_pkg::WB))) begin
+      $fatal(1, "S3K CLB currently supports only the WB std_cache dcache backend");
+    end
+    if (S3KClbEn && (CVA6Cfg.CvxifEn || CVA6Cfg.RVV)) begin
+      $fatal(1, "S3K CLB currently owns the extra writeback slot and requires CVXIF/RVV off");
+    end
+  end
 
   // Transprecision floating-point extensions configuration
   localparam bit RVFVec     = RVF             & CVA6Cfg.XFVec & FLen>32; // FP32 vectors available if vectors and larger fmt enabled
@@ -174,7 +186,7 @@ module cva6
   localparam bit XF8Vec     = CVA6Cfg.XF8     & CVA6Cfg.XFVec & FLen>8;  // FP8 vectors available if vectors and larger fmt enabled
 
   localparam bit EnableAccelerator = CVA6Cfg.RVV;  // Currently only used by V extension (Ara)
-  localparam int unsigned NrWbPorts = (CVA6Cfg.CvxifEn || EnableAccelerator) ? 5 : 4;
+  localparam int unsigned NrWbPorts = (CVA6Cfg.CvxifEn || EnableAccelerator || S3KClbEn) ? 5 : 4;
 
   localparam NrRgprPorts = 2;
 
@@ -354,6 +366,14 @@ module cva6
   logic x_issue_valid_id_ex;
   logic x_issue_ready_ex_id;
   logic [31:0] x_off_instr_id_ex;
+  // S3K CLB
+  logic [TRANS_ID_BITS-1:0] clb_trans_id_ex_id;
+  riscv::xlen_t clb_result_ex_id;
+  logic clb_valid_ex_id;
+  exception_t clb_exception_ex_id;
+  logic clb_we_ex_id;
+  logic clb_valid_id_ex;
+  logic clb_ready_ex_id;
   // --------------
   // EX <-> COMMIT
   // --------------
@@ -439,6 +459,18 @@ module cva6
   riscv::pmpcfg_t [15:0] pmpcfg;
   logic [15:0][riscv::PLEN-3:0] pmpaddr;
   logic [31:0] mcountinhibit_csr_perf;
+  logic s3k_clb_enabled_csr_clb;
+  logic [riscv::XLEN-1:0] s3k_ctable_base_csr_clb;
+  logic [riscv::XLEN-1:0] s3k_setup_base_csr_clb;
+  logic [riscv::XLEN-1:0] s3k_setup_limit_csr_clb;
+  logic [31:0] s3k_setup_meta_csr_clb;
+  logic [riscv::XLEN-1:0] s3k_cfr_base_clb_csr;
+  logic [riscv::XLEN-1:0] s3k_cfr_limit_clb_csr;
+  logic [31:0] s3k_cfr_meta_clb_csr;
+  logic s3k_cfr_we_clb_csr;
+  logic [riscv::XLEN-1:0] s3k_cfr_base_csr_clb;
+  logic [riscv::XLEN-1:0] s3k_cfr_limit_csr_clb;
+  logic [31:0] s3k_cfr_meta_csr_clb;
   // ----------------------------
   // Performance Counters <-> *
   // ----------------------------
@@ -501,6 +533,8 @@ module cva6
   dcache_req_o_t [            2:0]                       dcache_req_ports_cache_ex;
   dcache_req_i_t [            1:0]                       dcache_req_ports_acc_cache;
   dcache_req_o_t [            1:0]                       dcache_req_ports_cache_acc;
+  dcache_req_i_t                                          s3k_clb_dcache_req;
+  dcache_req_o_t                                          s3k_clb_dcache_resp;
   logic                                                  dcache_commit_wbuffer_empty;
   logic                                                  dcache_commit_wbuffer_not_ni;
 
@@ -562,7 +596,8 @@ module cva6
   // ID
   // ---------
   id_stage #(
-      .CVA6Cfg(CVA6ExtendCfg)
+      .CVA6Cfg  (CVA6ExtendCfg),
+      .S3KClbEn(S3KClbEn)
   ) id_stage_i (
       .clk_i,
       .rst_ni (rst_uarch_n),
@@ -647,6 +682,27 @@ module cva6
     assign wt_valid_ex_id = {
       flu_valid_ex_id, load_valid_ex_id, store_valid_ex_id, fpu_valid_ex_id, acc_valid_ex_id
     };
+  end else if (S3KClbEn) begin
+    assign trans_id_ex_id = {
+      clb_trans_id_ex_id,
+      flu_trans_id_ex_id,
+      load_trans_id_ex_id,
+      store_trans_id_ex_id,
+      fpu_trans_id_ex_id
+    };
+    assign wbdata_ex_id = {
+      clb_result_ex_id, flu_result_ex_id, load_result_ex_id, store_result_ex_id, fpu_result_ex_id
+    };
+    assign ex_ex_ex_id = {
+      clb_exception_ex_id,
+      flu_exception_ex_id,
+      load_exception_ex_id,
+      store_exception_ex_id,
+      fpu_exception_ex_id
+    };
+    assign wt_valid_ex_id = {
+      clb_valid_ex_id, flu_valid_ex_id, load_valid_ex_id, store_valid_ex_id, fpu_valid_ex_id
+    };
   end else begin
     assign trans_id_ex_id = {
       flu_trans_id_ex_id, load_trans_id_ex_id, store_trans_id_ex_id, fpu_trans_id_ex_id
@@ -714,6 +770,9 @@ module cva6
       .x_issue_valid_o       (x_issue_valid_id_ex),
       .x_issue_ready_i       (x_issue_ready_ex_id),
       .x_off_instr_o         (x_off_instr_id_ex),
+      // S3K CLB
+      .clb_valid_o           (clb_valid_id_ex),
+      .clb_ready_i           (clb_ready_ex_id),
       // Accelerator
       .issue_instr_o         (issue_instr_id_acc),
       .issue_instr_hs_o      (issue_instr_hs_id_acc),
@@ -724,6 +783,7 @@ module cva6
       .ex_ex_i               (ex_ex_ex_id),
       .wt_valid_i            (wt_valid_ex_id),
       .x_we_i                (x_we_ex_id),
+      .clb_we_i              (clb_we_ex_id),
 
       .waddr_i              (waddr_commit_id),
       .wdata_i              (wdata_commit_id),
@@ -745,7 +805,8 @@ module cva6
   ex_stage #(
       .CVA6Cfg   (CVA6ExtendCfg),
       .ASID_WIDTH(ASID_WIDTH),
-      .VMID_WIDTH(VMID_WIDTH)
+      .VMID_WIDTH(VMID_WIDTH),
+      .S3KClbEn  (S3KClbEn)
   ) ex_stage_i (
       .clk_i(clk_i),
       .rst_ni(rst_uarch_n),
@@ -775,6 +836,7 @@ module cva6
       .csr_addr_o(csr_addr_ex_csr),
       .csr_commit_i(csr_commit_commit_ex),  // from commit
       .csr_hs_ld_st_inst_o(csr_hs_ld_st_inst_ex),  // signals a Hypervisor Load/Store Instruction
+      .s3k_clb_enabled_i(s3k_clb_enabled_csr_clb),
       // MULT
       .mult_valid_i(mult_valid_id_ex),
       // LSU
@@ -821,6 +883,26 @@ module cva6
       .x_we_o                  (x_we_ex_id),
       .cvxif_req_o             (cvxif_req),
       .cvxif_resp_i            (cvxif_resp),
+      // S3K CLB
+      .clb_valid_i             (clb_valid_id_ex),
+      .clb_ready_o             (clb_ready_ex_id),
+      .clb_trans_id_o          (clb_trans_id_ex_id),
+      .clb_exception_o         (clb_exception_ex_id),
+      .clb_result_o            (clb_result_ex_id),
+      .clb_valid_o             (clb_valid_ex_id),
+      .clb_we_o                (clb_we_ex_id),
+      .clb_commit_instr_i      (commit_instr_id_commit[0]),
+      .clb_no_st_pending_i     (no_st_pending_commit),
+      .s3k_ctable_base_i       (s3k_ctable_base_csr_clb),
+      .s3k_setup_base_i        (s3k_setup_base_csr_clb),
+      .s3k_setup_limit_i       (s3k_setup_limit_csr_clb),
+      .s3k_setup_meta_i        (s3k_setup_meta_csr_clb),
+      .s3k_cfr_we_o            (s3k_cfr_we_clb_csr),
+      .s3k_cfr_base_o          (s3k_cfr_base_clb_csr),
+      .s3k_cfr_limit_o         (s3k_cfr_limit_clb_csr),
+      .s3k_cfr_meta_o          (s3k_cfr_meta_clb_csr),
+      .s3k_clb_dcache_req_o    (s3k_clb_dcache_req),
+      .s3k_clb_dcache_resp_i   (s3k_clb_dcache_resp),
       // Accelerator
       .acc_valid_i             (acc_valid_acc_ex),
       // Performance counters
@@ -917,7 +999,8 @@ module cva6
       .CVA6Cfg       (CVA6ExtendCfg),
       .AsidWidth     (ASID_WIDTH),
       .VmidWidth     (VMID_WIDTH),
-      .MHPMCounterNum(MHPMCounterNum)
+      .MHPMCounterNum(MHPMCounterNum),
+      .S3KClbEn      (S3KClbEn)
   ) csr_regfile_i (
       .flush_o                 (flush_csr_ctrl),
       .halt_csr_o              (halt_csr_ctrl),
@@ -992,6 +1075,18 @@ module cva6
       .perf_we_o               (we_csr_perf),
       .pmpcfg_o                (pmpcfg),
       .pmpaddr_o               (pmpaddr),
+      .s3k_clb_enabled_o       (s3k_clb_enabled_csr_clb),
+      .s3k_ctable_base_o       (s3k_ctable_base_csr_clb),
+      .s3k_setup_base_o        (s3k_setup_base_csr_clb),
+      .s3k_setup_limit_o       (s3k_setup_limit_csr_clb),
+      .s3k_setup_meta_o        (s3k_setup_meta_csr_clb),
+      .s3k_cfr_base_o          (s3k_cfr_base_csr_clb),
+      .s3k_cfr_limit_o         (s3k_cfr_limit_csr_clb),
+      .s3k_cfr_meta_o          (s3k_cfr_meta_csr_clb),
+      .s3k_cfr_we_i            (s3k_cfr_we_clb_csr),
+      .s3k_cfr_base_i          (s3k_cfr_base_clb_csr),
+      .s3k_cfr_limit_i         (s3k_cfr_limit_clb_csr),
+      .s3k_cfr_meta_i          (s3k_cfr_meta_clb_csr),
       .mcountinhibit_o         (mcountinhibit_csr_perf),
       .debug_req_i,
       .ipi_i,
@@ -1104,14 +1199,15 @@ module cva6
   dcache_req_o_t [NumPorts-1:0] dcache_req_from_cache;
 
   // D$ request
-  assign dcache_req_to_cache[0] = dcache_req_ports_ex_cache[0];
+  assign dcache_req_to_cache[0] = S3KClbEn ? s3k_clb_dcache_req : dcache_req_ports_ex_cache[0];
   assign dcache_req_to_cache[1] = dcache_req_ports_ex_cache[1];
   assign dcache_req_to_cache[2] = dcache_req_ports_acc_cache[0];
   assign dcache_req_to_cache[3] = dcache_req_ports_ex_cache[2].data_req ? dcache_req_ports_ex_cache [2] :
                                                                           dcache_req_ports_acc_cache[1];
 
   // D$ response
-  assign dcache_req_ports_cache_ex[0] = dcache_req_from_cache[0];
+  assign dcache_req_ports_cache_ex[0] = S3KClbEn ? '0 : dcache_req_from_cache[0];
+  assign s3k_clb_dcache_resp = S3KClbEn ? dcache_req_from_cache[0] : '0;
   assign dcache_req_ports_cache_ex[1] = dcache_req_from_cache[1];
   assign dcache_req_ports_cache_acc[0] = dcache_req_from_cache[2];
   always_comb begin : gen_dcache_req_store_data_gnt
