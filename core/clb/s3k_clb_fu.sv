@@ -156,7 +156,8 @@ module s3k_clb_fu
     // Check whether an issued operation belongs to the dedicated CLB FU.
     function automatic logic is_clb_op(input fu_op op);
         unique case (op)
-            CLB_M_FILL, CLB_M_FLUSH, CLB_M_READ, CLB_M_INVALID, CLB_U_GET, CLB_U_DELETE:
+            CLB_M_FILL, CLB_M_FLUSH, CLB_M_READ, CLB_M_INVALID,
+            CLB_U_REVOKE, CLB_U_GET, CLB_U_DELETE:
             is_clb_op = 1'b1;
             default: is_clb_op = 1'b0;
         endcase
@@ -170,6 +171,7 @@ module s3k_clb_fu
             CLB_M_FLUSH:   clb_cmd_from_fu_op = ClbCmdMFlush;
             CLB_M_READ:    clb_cmd_from_fu_op = ClbCmdMRead;
             CLB_M_INVALID: clb_cmd_from_fu_op = ClbCmdMInvalid;
+            CLB_U_REVOKE:  clb_cmd_from_fu_op = ClbCmdURevoke;
             CLB_U_GET:     clb_cmd_from_fu_op = ClbCmdUGet;
             CLB_U_DELETE:  clb_cmd_from_fu_op = ClbCmdUDelete;
             default:       clb_cmd_from_fu_op = ClbCmdMRead;

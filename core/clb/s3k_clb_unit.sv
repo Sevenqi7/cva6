@@ -41,22 +41,27 @@ module s3k_clb_unit
 
   // Memory-backed uclb.get/uclb.delete operations read capability metadata and
   // address-range words. uclb.delete additionally writes the modified words
-  // back.
-  typedef enum logic [2:0] {
+  // back, while uclb.revoke walks and updates metadata words only.
+  typedef enum logic [3:0] {
     StateIdle,           // No memory command in flight; accept one command.
     StateReadMetaReq,    // Request capability metadata from the table.
     StateReadMetaWait,   // Wait for metadata read data.
     StateReadRangeReq,   // Request capability address range from the table.
     StateReadRangeWait,  // Wait for range read data and finish decode.
     StateWriteMetaReq,   // Write deleted metadata back to the table.
-    StateWriteRangeReq   // Write range back and complete delete.
+    StateWriteRangeReq,  // Write range back and complete delete.
+    StateReadChildMetaReq,   // Request the next child metadata for revoke.
+    StateReadChildMetaWait,  // Wait for the child metadata read data.
+    StateWriteChildMetaReq,  // Invalidate the child owner for revoke.
+    StateWriteParentMetaReq  // Write reclaimed parent cfree for revoke.
   } state_e;
 
   // Tracks which memory-backed command is being serviced by the FSM.
   typedef enum logic [1:0] {
     MemOpNone,   // No memory operation is active.
     MemOpGet,    // uclb.get missed in the hardware table.
-    MemOpDelete  // uclb.delete is reading and clearing a table entry.
+    MemOpDelete, // uclb.delete is reading and clearing a table entry.
+    MemOpRevoke  // uclb.revoke reclaims one child capability.
   } mem_op_e;
 
   state_e state_q;
@@ -69,8 +74,13 @@ module s3k_clb_unit
   logic [63:0]  pending_addr_q;
   // Capability table data captured between metadata/range requests.
   logic [63:0]  read_meta_q;
+  logic [63:0]  read_child_meta_q;
   logic [63:0]  write_meta_q;
   logic [63:0]  write_range_q;
+  logic [63:0]  write_parent_meta_q;
+  logic [10:0]  revoke_child_index_q;
+  logic [11:0]  revoke_child_index_sum;
+  logic [15:0]  revoke_remaining_q;
   // Pulsed one cycle after a D$ grant to validate the outstanding tag.
   logic         tag_valid_q;
 
@@ -81,30 +91,10 @@ module s3k_clb_unit
 
   logic cmd_fire;
 
-  // Hardware table lookup path for uclb.get fast hits.
-  logic table_lookup_valid;
-  logic [10:0] table_lookup_index;
-  logic [15:0] table_lookup_pid;
-  logic table_lookup_hit;
-  clb_line_t table_lookup_entry;
-
-  // Hardware table read path for mclb.read.
-  logic table_read_valid;
-  logic [LineSelectWidth-1:0] table_read_line;
-  logic table_read_hit;
-  clb_line_t table_read_entry;
-
-  // Hardware table update paths for mclb.fill/flush/invalid and uclb.delete.
-  logic table_fill_valid;
-  logic [LineSelectWidth-1:0] table_fill_line;
-  clb_line_t table_fill_entry;
-  logic table_flush;
-  logic table_invalidate_line_valid;
-  logic [LineSelectWidth-1:0] table_invalidate_line;
-  logic table_invalidate_index_valid;
-  logic [10:0] table_invalidate_index;
-  logic table_invalidate_pid_valid;
-  logic [15:0] table_invalidate_pid;
+  // Serialized command-side CLB table access. CLB instructions and internal
+  // delete/revoke maintenance do not issue concurrently.
+  clb_table_cmd_req_t  table_cmd_req;
+  clb_table_cmd_resp_t table_cmd_resp;
 
   // Combinational access-check response used by the LSU.
   logic table_access_hit;
@@ -123,6 +113,10 @@ module s3k_clb_unit
     perm_ok: table_access_perm_ok,
     entry:   table_access_entry
   };
+  // While reading parent metadata for uclb.revoke, cfree[10:0] gives the next
+  // child offset relative to the parent capability index.
+  assign revoke_child_index_sum = {1'b0, pending_index_q} +
+                                  {1'b0, dcache_resp_i.data_rdata[26:16]};
 
   // The in-memory capability table stores one 16-byte entry per index.
   function automatic logic [63:0] ctable_addr(
@@ -132,27 +126,41 @@ module s3k_clb_unit
     ctable_addr = base + {49'b0, index, 4'b0};
   endfunction
 
-  // Select a hardware CLB line from the low bits of rs1. Callers must check the
-  // full rs1 value with line_value_in_range before using this result.
-  function automatic logic [LineSelectWidth-1:0] line_select(input logic [63:0] value);
-    line_select = value[LineSelectWidth-1:0];
+  // Metadata helper functions for the S3K memory capability layout:
+  // {rwx[2:0], slot[7:0], csize[15:0], cfree[15:0], owner[15:0]}.
+  function automatic logic [15:0] meta_owner(input logic [63:0] metadata);
+    meta_owner = metadata[15:0];
   endfunction
 
-  // Machine-mode line selectors must name an implemented physical CLB line.
-  function automatic logic line_value_in_range(input logic [63:0] value);
-    line_value_in_range = (value < 64'(NumLines));
+  function automatic logic [15:0] meta_cfree(input logic [63:0] metadata);
+    meta_cfree = metadata[31:16];
+  endfunction
+
+  function automatic logic [15:0] meta_csize(input logic [63:0] metadata);
+    meta_csize = metadata[47:32];
+  endfunction
+
+  function automatic logic meta_has_children(input logic [63:0] metadata);
+    meta_has_children = meta_cfree(metadata) < meta_csize(metadata);
+  endfunction
+
+  function automatic logic [15:0] remaining_after_revoke(
+    input logic [63:0] parent_metadata,
+    input logic [63:0] child_metadata
+  );
+    remaining_after_revoke = meta_csize(parent_metadata) -
+                             (meta_cfree(parent_metadata) + meta_cfree(child_metadata));
+  endfunction
+
+  // Select a hardware CLB line from the low bits of rs1. Callers must check that
+  // the full rs1 value names an implemented physical line before using this.
+  function automatic logic [LineSelectWidth-1:0] line_select(input logic [63:0] value);
+    line_select = value[LineSelectWidth-1:0];
   endfunction
 
   // User-mode capability indices are 11-bit logical table indices.
   function automatic logic user_index_in_range(input logic [63:0] value);
     user_index_in_range = (value[63:11] == '0);
-  endfunction
-
-  // Clear the owner and free fields in metadata to mark the capability as
-  // deleted.
-  // The remaining metadata bits are preserved by the current software layout.
-  function automatic logic [63:0] delete_metadata(input logic [63:0] metadata);
-    delete_metadata = {metadata[63:56], 8'b0, metadata[47:16], 16'b0};
   endfunction
 
   // Convert base+size in the range word into the exclusive byte upper bound used
@@ -216,7 +224,8 @@ module s3k_clb_unit
 
     unique case (state_q)
       StateReadMetaReq,
-      StateReadRangeReq: begin
+      StateReadRangeReq,
+      StateReadChildMetaReq: begin
         // Read one 64-bit capability field word.
         dcache_req_o.data_req = 1'b1;
         dcache_req_o.data_we  = 1'b0;
@@ -234,64 +243,75 @@ module s3k_clb_unit
         dcache_req_o.data_we    = 1'b1;
         dcache_req_o.data_wdata = write_range_q;
       end
+      StateWriteChildMetaReq,
+      StateWriteParentMetaReq: begin
+        // Revoke writes child metadata first, then the reclaimed parent
+        // metadata. This order mirrors software revoke: a reset midway cannot
+        // resurrect a child after the parent has reclaimed it.
+        dcache_req_o.data_req   = 1'b1;
+        dcache_req_o.data_we    = 1'b1;
+        dcache_req_o.data_wdata = write_meta_q;
+      end
       default: ;
     endcase
   end
 
-  // Translate commands and delete completion into hardware table operations.
-  // These updates are separate from the memory walk FSM because mclb.* commands
-  // usually complete in one cycle without touching memory.
+  // Translate CLB instructions and memory-operation completions into a single
+  // command-side hardware table operation.
   always_comb begin
-    table_lookup_valid = cmd_fire && (cmd_i.op == ClbCmdUGet) &&
-                         user_index_in_range(cmd_i.rs1_value);
-    table_lookup_index = cmd_i.rs1_value[10:0];
-    table_lookup_pid   = cmd_i.pid;
-
-    table_read_valid = cmd_fire && (cmd_i.op == ClbCmdMRead);
-    table_read_line  = line_select(cmd_i.rs1_value);
-
-    table_fill_valid    = 1'b0;
-    table_fill_line     = '0;
-    table_fill_entry    = '0;
-    table_flush         = 1'b0;
-    table_invalidate_line_valid  = 1'b0;
-    table_invalidate_line        = '0;
-    table_invalidate_index_valid = 1'b0;
-    table_invalidate_index       = '0;
-    table_invalidate_pid_valid   = 1'b0;
-    table_invalidate_pid         = '0;
+    table_cmd_req = '0;
 
     if (cmd_fire) begin
       unique case (cmd_i.op)
+        ClbCmdUGet: begin
+          // uclb.get probes the cached table before walking memory.
+          if (user_index_in_range(cmd_i.rs1_value)) begin
+            table_cmd_req.valid = 1'b1;
+            table_cmd_req.op    = ClbTableCmdLookupIndex;
+            table_cmd_req.index = cmd_i.rs1_value[10:0];
+            table_cmd_req.pid   = cmd_i.pid;
+          end
+        end
+
+        ClbCmdMRead: begin
+          // mclb.read copies one physical line into the CFR CSRs.
+          table_cmd_req.valid = 1'b1;
+          table_cmd_req.op    = ClbTableCmdReadLine;
+          table_cmd_req.line  = line_select(cmd_i.rs1_value);
+        end
+
         ClbCmdMFill: begin
           // mclb.fill installs software-staged bounds and metadata into the
           // explicitly selected hardware line.
           if ((cmd_i.priv == PrivM) &&
-              line_value_in_range(cmd_i.rs1_value) &&
+              (cmd_i.rs1_value < 64'(NumLines)) &&
               (cmd_i.setup_limit > cmd_i.setup_base)) begin
-            table_fill_valid           = 1'b1;
-            table_fill_line            = line_select(cmd_i.rs1_value);
-            table_fill_entry.valid     = 1'b1;
-            table_fill_entry.pid       = cmd_i.pid;
-            table_fill_entry.index     = cmd_i.setup_meta[31:21];
-            table_fill_entry.cfree     = cmd_i.setup_meta[20:12];
-            table_fill_entry.csize     = cmd_i.setup_meta[11:3];
-            table_fill_entry.perms     = cmd_i.setup_meta[2:0];
-            table_fill_entry.base      = cmd_i.setup_base;
-            table_fill_entry.limit     = cmd_i.setup_limit;
+            table_cmd_req.valid       = 1'b1;
+            table_cmd_req.op          = ClbTableCmdFillLine;
+            table_cmd_req.line        = line_select(cmd_i.rs1_value);
+            table_cmd_req.entry.valid = 1'b1;
+            table_cmd_req.entry.pid   = cmd_i.pid;
+            table_cmd_req.entry.index = cmd_i.setup_meta[31:21];
+            table_cmd_req.entry.cfree = cmd_i.setup_meta[20:12];
+            table_cmd_req.entry.csize = cmd_i.setup_meta[11:3];
+            table_cmd_req.entry.perms = cmd_i.setup_meta[2:0];
+            table_cmd_req.entry.base  = cmd_i.setup_base;
+            table_cmd_req.entry.limit = cmd_i.setup_limit;
           end
         end
         ClbCmdMFlush: begin
           // mclb.flush invalidates the complete hardware table.
           if ((cmd_i.priv == PrivM) && (cmd_i.rd == 5'b0) && (cmd_i.rs1 == 5'b0)) begin
-            table_flush = 1'b1;
+            table_cmd_req.valid = 1'b1;
+            table_cmd_req.op    = ClbTableCmdFlushAll;
           end
         end
         ClbCmdMInvalid: begin
           // mclb.invalid invalidates one physical hardware line.
-          if ((cmd_i.priv == PrivM) && line_value_in_range(cmd_i.rs1_value)) begin
-            table_invalidate_line_valid = 1'b1;
-            table_invalidate_line       = line_select(cmd_i.rs1_value);
+          if ((cmd_i.priv == PrivM) && (cmd_i.rs1_value < 64'(NumLines))) begin
+            table_cmd_req.valid = 1'b1;
+            table_cmd_req.op    = ClbTableCmdInvalidateLine;
+            table_cmd_req.line  = line_select(cmd_i.rs1_value);
           end
         end
         default: ;
@@ -303,10 +323,34 @@ module s3k_clb_unit
     if ((state_q == StateWriteRangeReq) &&
         dcache_resp_i.data_gnt &&
         (mem_op_q == MemOpDelete)) begin
-      table_invalidate_index_valid = 1'b1;
-      table_invalidate_index       = pending_index_q;
-      table_invalidate_pid_valid   = 1'b1;
-      table_invalidate_pid         = pending_pid_q;
+      table_cmd_req.valid = 1'b1;
+      table_cmd_req.op    = ClbTableCmdInvalidateIndexPid;
+      table_cmd_req.index = pending_index_q;
+      table_cmd_req.pid   = pending_pid_q;
+    end
+
+    // Once uclb.revoke clears the child owner in memory, invalidate only cached
+    // copies of that child. The child can belong to another process, so do not
+    // use a PID filter here.
+    if ((state_q == StateWriteChildMetaReq) &&
+        dcache_resp_i.data_gnt &&
+        (mem_op_q == MemOpRevoke)) begin
+      table_cmd_req.valid = 1'b1;
+      table_cmd_req.op    = ClbTableCmdInvalidateIndex;
+      table_cmd_req.index = revoke_child_index_q;
+    end
+
+    // Revoke does not delete the parent capability. When the parent cfree
+    // writeback is accepted, keep any cached parent line valid and update only
+    // its cached cfree metadata.
+    if ((state_q == StateWriteParentMetaReq) &&
+        dcache_resp_i.data_gnt &&
+        (mem_op_q == MemOpRevoke)) begin
+      table_cmd_req.valid = 1'b1;
+      table_cmd_req.op    = ClbTableCmdUpdateCfree;
+      table_cmd_req.index = pending_index_q;
+      table_cmd_req.pid   = pending_pid_q;
+      table_cmd_req.cfree = write_parent_meta_q[24:16];
     end
   end
 
@@ -317,26 +361,8 @@ module s3k_clb_unit
   ) i_table (
     .clk_i,
     .rst_ni,
-    .lookup_valid_i          (table_lookup_valid),
-    .lookup_index_i          (table_lookup_index),
-    .lookup_pid_i            (table_lookup_pid),
-    .lookup_hit_o            (table_lookup_hit),
-    .lookup_line_o           (),
-    .lookup_entry_o          (table_lookup_entry),
-    .read_valid_i            (table_read_valid),
-    .read_line_i             (table_read_line),
-    .read_hit_o              (table_read_hit),
-    .read_entry_o            (table_read_entry),
-    .fill_valid_i            (table_fill_valid),
-    .fill_line_i             (table_fill_line),
-    .fill_entry_i            (table_fill_entry),
-    .flush_i                 (table_flush),
-    .invalidate_line_valid_i (table_invalidate_line_valid),
-    .invalidate_line_i       (table_invalidate_line),
-    .invalidate_index_valid_i(table_invalidate_index_valid),
-    .invalidate_index_i      (table_invalidate_index),
-    .invalidate_pid_valid_i  (table_invalidate_pid_valid),
-    .invalidate_pid_i        (table_invalidate_pid),
+    .cmd_i                   (table_cmd_req),
+    .cmd_resp_o              (table_cmd_resp),
     .access_valid_i          (access_req_i.valid),
     .access_pid_i            (access_req_i.pid),
     .access_addr_i           (access_req_i.addr),
@@ -360,8 +386,12 @@ module s3k_clb_unit
       pending_pid_q      <= '0;
       pending_addr_q     <= '0;
       read_meta_q        <= '0;
+      read_child_meta_q  <= '0;
       write_meta_q       <= '0;
       write_range_q      <= '0;
+      write_parent_meta_q <= '0;
+      revoke_child_index_q <= '0;
+      revoke_remaining_q <= '0;
       tag_valid_q        <= 1'b0;
       resp_q             <= '0;
       resp_valid_q       <= 1'b0;
@@ -388,7 +418,7 @@ module s3k_clb_unit
                 // Only M-mode may install a line, and the selected line and
                 // staged bounds must be valid.
                 if (cmd_i.priv != PrivM ||
-                    !line_value_in_range(cmd_i.rs1_value) ||
+                    !(cmd_i.rs1_value < 64'(NumLines)) ||
                     cmd_i.setup_limit <= cmd_i.setup_base) begin
                   set_illegal_result();
                 end else begin
@@ -408,20 +438,20 @@ module s3k_clb_unit
               ClbCmdMRead: begin
                 // mclb.read copies a valid hardware line into the CFR CSRs.
                 if (cmd_i.priv != PrivM ||
-                    !line_value_in_range(cmd_i.rs1_value) ||
-                    !table_read_hit) begin
+                    !(cmd_i.rs1_value < 64'(NumLines)) ||
+                    !table_cmd_resp.hit) begin
                   set_ok_result(ErrorValue, 1'b1);
                 end else begin
-                  set_cfr(table_read_entry.base, table_read_entry.limit,
-                          pack_meta(table_read_entry.index, table_read_entry.cfree,
-                                    table_read_entry.csize, table_read_entry.perms));
+                  set_cfr(table_cmd_resp.entry.base, table_cmd_resp.entry.limit,
+                          pack_meta(table_cmd_resp.entry.index, table_cmd_resp.entry.cfree,
+                                    table_cmd_resp.entry.csize, table_cmd_resp.entry.perms));
                   set_ok_result('0, 1'b1);
                 end
               end
 
               ClbCmdMInvalid: begin
                 // mclb.invalid removes one hardware line and has no writeback.
-                if (cmd_i.priv != PrivM || !line_value_in_range(cmd_i.rs1_value)) begin
+                if (cmd_i.priv != PrivM || !(cmd_i.rs1_value < 64'(NumLines))) begin
                   set_illegal_result();
                 end else begin
                   set_ok_result('0, 1'b0);
@@ -435,15 +465,32 @@ module s3k_clb_unit
                   set_illegal_result();
                 end else if (!user_index_in_range(cmd_i.rs1_value)) begin
                   set_ok_result(ErrorValue, 1'b1);
-                end else if (table_lookup_hit) begin
-                  set_cfr(table_lookup_entry.base, table_lookup_entry.limit,
-                          pack_meta(table_lookup_entry.index, table_lookup_entry.cfree,
-                                    table_lookup_entry.csize, table_lookup_entry.perms));
+                end else if (table_cmd_resp.hit) begin
+                  set_cfr(table_cmd_resp.entry.base, table_cmd_resp.entry.limit,
+                          pack_meta(table_cmd_resp.entry.index, table_cmd_resp.entry.cfree,
+                                    table_cmd_resp.entry.csize, table_cmd_resp.entry.perms));
                   set_ok_result('0, 1'b1);
                 end else if (cmd_i.ctable_base == '0) begin
                   set_ok_result(ErrorValue, 1'b1);
                 end else begin
                   mem_op_q       <= MemOpGet;
+                  pending_addr_q <= ctable_addr(cmd_i.ctable_base, cmd_i.rs1_value[10:0]);
+                  state_q        <= StateReadMetaReq;
+                end
+              end
+
+              ClbCmdURevoke: begin
+                // uclb.revoke reclaims one child capability per instruction.
+                // Software repeats the instruction until the returned
+                // remaining-child count reaches zero.
+                if (cmd_i.priv != PrivU) begin
+                  set_illegal_result();
+                end else if (!user_index_in_range(cmd_i.rs1_value)) begin
+                  set_ok_result(ErrorValue, 1'b1);
+                end else if (cmd_i.ctable_base == '0) begin
+                  set_ok_result(ErrorValue, 1'b1);
+                end else begin
+                  mem_op_q       <= MemOpRevoke;
                   pending_addr_q <= ctable_addr(cmd_i.ctable_base, cmd_i.rs1_value[10:0]);
                   state_q        <= StateReadMetaReq;
                 end
@@ -480,10 +527,33 @@ module s3k_clb_unit
 
         StateReadMetaWait: begin
           // Capture the metadata word, which contains owner/cfree/csize/perms.
+          // uclb.revoke only needs metadata, while get/delete continue to read
+          // the range word.
           if (dcache_resp_i.data_rvalid) begin
-            read_meta_q    <= dcache_resp_i.data_rdata;
-            pending_addr_q <= pending_addr_q + 64'd8;
-            state_q        <= StateReadRangeReq;
+            read_meta_q <= dcache_resp_i.data_rdata;
+            if (mem_op_q == MemOpRevoke) begin
+              if (meta_owner(dcache_resp_i.data_rdata) != pending_pid_q) begin
+                // Owner mismatch is a semantic failure returned in rd.
+                set_ok_result(ErrorValue, 1'b1);
+                state_q <= StateIdle;
+              end else if (!meta_has_children(dcache_resp_i.data_rdata)) begin
+                // Nothing left to revoke.
+                set_ok_result('0, 1'b1);
+                state_q <= StateIdle;
+              end else if ((dcache_resp_i.data_rdata[31:27] != '0) ||
+                           revoke_child_index_sum[11]) begin
+                set_ok_result(ErrorValue, 1'b1);
+                state_q <= StateIdle;
+              end else begin
+                revoke_child_index_q <= revoke_child_index_sum[10:0];
+                pending_addr_q       <= ctable_addr(pending_cmd_q.ctable_base,
+                                                    revoke_child_index_sum[10:0]);
+                state_q              <= StateReadChildMetaReq;
+              end
+            end else begin
+              pending_addr_q <= pending_addr_q + 64'd8;
+              state_q        <= StateReadRangeReq;
+            end
           end
         end
 
@@ -514,7 +584,7 @@ module s3k_clb_unit
               // Successful delete preserves the range word, clears
               // delete-related bits in metadata, and publishes the deleted
               // capability to CFR.
-              write_meta_q       <= delete_metadata(read_meta_q);
+              write_meta_q       <= {read_meta_q[63:56], 8'b0, read_meta_q[47:16], 16'b0};
               write_range_q      <= dcache_resp_i.data_rdata;
               cfr_update_q.base  <= cap_base_from_range(dcache_resp_i.data_rdata);
               cfr_update_q.limit <= cap_limit_from_range(dcache_resp_i.data_rdata);
@@ -538,6 +608,48 @@ module s3k_clb_unit
           if (dcache_resp_i.data_gnt) begin
             cfr_update_q.we <= 1'b1;
             set_ok_result('0, 1'b1);
+            state_q <= StateIdle;
+          end
+        end
+
+        StateReadChildMetaReq: begin
+          // Wait until D$ accepts the child metadata read request.
+          if (dcache_resp_i.data_gnt) begin
+            tag_valid_q <= 1'b1;
+            state_q     <= StateReadChildMetaWait;
+          end
+        end
+
+        StateReadChildMetaWait: begin
+          // Capture child metadata and prepare the two revoke writebacks. The
+          // child owner is intentionally not checked against the current PID:
+          // revocation is allowed to invalidate descendants owned by other
+          // processes.
+          if (dcache_resp_i.data_rvalid) begin
+            read_child_meta_q  <= dcache_resp_i.data_rdata;
+            write_meta_q       <= {dcache_resp_i.data_rdata[63:16], 16'b0};
+            write_parent_meta_q <= {read_meta_q[63:32],
+                                    read_meta_q[31:16] + dcache_resp_i.data_rdata[31:16],
+                                    read_meta_q[15:0]};
+            revoke_remaining_q <= remaining_after_revoke(read_meta_q, dcache_resp_i.data_rdata);
+            pending_addr_q     <= ctable_addr(pending_cmd_q.ctable_base, revoke_child_index_q);
+            state_q            <= StateWriteChildMetaReq;
+          end
+        end
+
+        StateWriteChildMetaReq: begin
+          // Clear the child owner first, then update the parent cfree.
+          if (dcache_resp_i.data_gnt) begin
+            write_meta_q   <= write_parent_meta_q;
+            pending_addr_q <= ctable_addr(pending_cmd_q.ctable_base, pending_index_q);
+            state_q        <= StateWriteParentMetaReq;
+          end
+        end
+
+        StateWriteParentMetaReq: begin
+          // Finish revoke and return the remaining unrevoked descendant count.
+          if (dcache_resp_i.data_gnt) begin
+            set_ok_result({48'b0, revoke_remaining_q}, 1'b1);
             state_q <= StateIdle;
           end
         end

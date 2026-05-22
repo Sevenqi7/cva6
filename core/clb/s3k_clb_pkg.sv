@@ -6,6 +6,7 @@ package s3k_clb_pkg;
   localparam logic [2:0] FunctMclbFlush   = 3'b001;
   localparam logic [2:0] FunctMclbRead    = 3'b010;
   localparam logic [2:0] FunctMclbInvalid = 3'b011;
+  localparam logic [2:0] FunctUclbRevoke  = 3'b100;
   localparam logic [2:0] FunctUclbGet     = 3'b101;
   localparam logic [2:0] FunctUclbDelete  = 3'b110;
 
@@ -43,6 +44,40 @@ package s3k_clb_pkg;
     logic [63:0] limit;  // Exclusive byte address upper bound.
   } clb_line_t;
 
+  // CLB table command operation. The command unit serializes all CLB
+  // instruction-side table probes and updates through this single port.
+  typedef enum logic [3:0] {
+    ClbTableCmdNone,
+    ClbTableCmdLookupIndex,
+    ClbTableCmdReadLine,
+    ClbTableCmdFillLine,
+    ClbTableCmdFlushAll,
+    ClbTableCmdInvalidateLine,
+    ClbTableCmdInvalidateIndex,
+    ClbTableCmdInvalidateIndexPid,
+    ClbTableCmdUpdateCfree
+  } clb_table_cmd_op_e;
+
+  // Command-side CLB table request. Not every field is consumed by every
+  // operation: line selects physical CLB lines, index/pid select logical
+  // capability entries, cfree updates cached parent metadata, and entry carries
+  // a complete replacement line for mclb.fill.
+  typedef struct packed {
+    logic              valid;  // Request is valid this cycle.
+    clb_table_cmd_op_e op;     // Table operation to perform.
+    logic [15:0]       line;   // Physical CLB line selector.
+    logic [10:0]       index;  // Logical capability-table index.
+    logic [15:0]       pid;    // S3K process identifier.
+    logic [8:0]        cfree;  // Replacement cfree value.
+    clb_line_t         entry;  // Full line payload for fill operations.
+  } clb_table_cmd_req_t;
+
+  // Command-side CLB table response for lookup and read operations.
+  typedef struct packed {
+    logic      hit;    // Requested line or logical entry was present.
+    clb_line_t entry;  // Matching cached capability.
+  } clb_table_cmd_resp_t;
+
   // Decoded CLB operation selected by the instruction decoder. This enum is
   // used between the CLB FU and the CLB unit instead of carrying funct3.
   typedef enum logic [2:0] {
@@ -50,6 +85,7 @@ package s3k_clb_pkg;
     ClbCmdMFlush,
     ClbCmdMRead,
     ClbCmdMInvalid,
+    ClbCmdURevoke,
     ClbCmdUGet,
     ClbCmdUDelete
   } clb_cmd_op_e;
@@ -113,6 +149,7 @@ package s3k_clb_pkg;
       FunctMclbFlush,
       FunctMclbRead,
       FunctMclbInvalid,
+      FunctUclbRevoke,
       FunctUclbGet,
       FunctUclbDelete: is_clb_funct = 1'b1;
       default:         is_clb_funct = 1'b0;
@@ -129,6 +166,7 @@ package s3k_clb_pkg;
   function automatic logic clb_instr_has_writeback(input logic [2:0] funct3);
     unique case (funct3)
       FunctMclbRead,
+      FunctUclbRevoke,
       FunctUclbGet,
       FunctUclbDelete: clb_instr_has_writeback = 1'b1;
       default:         clb_instr_has_writeback = 1'b0;

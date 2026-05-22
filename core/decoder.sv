@@ -106,6 +106,7 @@ module decoder
       FunctMclbFlush:   decode_s3k_clb_op = CLB_M_FLUSH;
       FunctMclbRead:    decode_s3k_clb_op = CLB_M_READ;
       FunctMclbInvalid: decode_s3k_clb_op = CLB_M_INVALID;
+      FunctUclbRevoke:  decode_s3k_clb_op = CLB_U_REVOKE;
       FunctUclbGet:     decode_s3k_clb_op = CLB_U_GET;
       FunctUclbDelete:  decode_s3k_clb_op = CLB_U_DELETE;
       default:          decode_s3k_clb_op = ADD;

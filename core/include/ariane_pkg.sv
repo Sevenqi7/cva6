@@ -538,6 +538,7 @@ package ariane_pkg;
     CLB_M_FLUSH,
     CLB_M_READ,
     CLB_M_INVALID,
+    CLB_U_REVOKE,
     CLB_U_GET,
     CLB_U_DELETE,
     // Or-Combine and REV8
