@@ -21,7 +21,8 @@ module ex_stage
     parameter config_pkg::cva6_cfg_t CVA6Cfg = config_pkg::cva6_cfg_empty,
     parameter int unsigned ASID_WIDTH = 1,
     parameter int unsigned VMID_WIDTH = 1,
-    parameter bit S3KClbEn = 1'b0
+    parameter bit S3KClbEn = 1'b0,
+    parameter int unsigned S3KClbNumLines = 8
 ) (
     // Subsystem Clock - SUBSYSTEM
     input  logic                                                        clk_i,
@@ -161,6 +162,8 @@ module ex_stage
     input  scoreboard_entry_t                                           clb_commit_instr_i,
     // S3K CLB waits until prior stores are drained before side effects
     input  logic                                                        clb_no_st_pending_i,
+    // A younger timer-interrupt exception entry is already queued behind the commit head
+    input  logic                                                        revoke_irq_behind_i,
     input  logic                   [  riscv::XLEN-1:0]                  s3k_ctable_base_i,
     input  logic                   [  riscv::XLEN-1:0]                  s3k_setup_base_i,
     input  logic                   [  riscv::XLEN-1:0]                  s3k_setup_limit_i,
@@ -589,7 +592,7 @@ module ex_stage
     );
 
     s3k_clb_unit #(
-      .NumLines(8)
+      .NumLines(S3KClbNumLines)
     ) s3k_clb_unit_i (
       .clk_i,
       .rst_ni,
@@ -601,8 +604,9 @@ module ex_stage
       .cfr_update_o      (s3k_clb_cfr_update),
       .access_req_i      (s3k_clb_access_req),
       .access_resp_o     (s3k_clb_access_resp),
-      .dcache_req_o      (s3k_clb_dcache_req_o),
-      .dcache_resp_i     (s3k_clb_dcache_resp_i)
+      .dcache_req_o         (s3k_clb_dcache_req_o),
+      .dcache_resp_i        (s3k_clb_dcache_resp_i),
+      .revoke_irq_behind_i  (revoke_irq_behind_i)
     );
 
     assign s3k_cfr_we_o    = s3k_clb_cfr_update.we;

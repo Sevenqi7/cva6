@@ -20,6 +20,7 @@ module cva6
     parameter config_pkg::cva6_cfg_t CVA6Cfg = cva6_config_pkg::cva6_cfg,
     parameter bit IsRVFI = bit'(cva6_config_pkg::CVA6ConfigRvfiTrace),
     parameter bit S3KClbEn = bit'(0),
+    parameter int unsigned S3KClbNumLines = 8,
     // RVFI
     parameter type rvfi_probes_t = struct packed {
       logic [TRANS_ID_BITS-1:0]                                               issue_pointer;
@@ -471,6 +472,7 @@ module cva6
   logic [riscv::XLEN-1:0] s3k_cfr_base_csr_clb;
   logic [riscv::XLEN-1:0] s3k_cfr_limit_csr_clb;
   logic [31:0] s3k_cfr_meta_csr_clb;
+  logic revoke_irq_behind;
   // ----------------------------
   // Performance Counters <-> *
   // ----------------------------
@@ -790,6 +792,7 @@ module cva6
       .we_gpr_i             (we_gpr_commit_id),
       .we_fpr_i             (we_fpr_commit_id),
       .commit_instr_o       (commit_instr_id_commit),
+      .revoke_irq_behind_o  (revoke_irq_behind),
       .commit_ack_i         (commit_ack),
       // Performance Counters
       .stall_issue_o        (stall_issue),
@@ -806,7 +809,8 @@ module cva6
       .CVA6Cfg   (CVA6ExtendCfg),
       .ASID_WIDTH(ASID_WIDTH),
       .VMID_WIDTH(VMID_WIDTH),
-      .S3KClbEn  (S3KClbEn)
+      .S3KClbEn  (S3KClbEn),
+      .S3KClbNumLines(S3KClbNumLines)
   ) ex_stage_i (
       .clk_i(clk_i),
       .rst_ni(rst_uarch_n),
@@ -893,6 +897,7 @@ module cva6
       .clb_we_o                (clb_we_ex_id),
       .clb_commit_instr_i      (commit_instr_id_commit[0]),
       .clb_no_st_pending_i     (no_st_pending_commit),
+      .revoke_irq_behind_i     (revoke_irq_behind),
       .s3k_ctable_base_i       (s3k_ctable_base_csr_clb),
       .s3k_setup_base_i        (s3k_setup_base_csr_clb),
       .s3k_setup_limit_i       (s3k_setup_limit_csr_clb),

@@ -119,6 +119,8 @@ module issue_stage
     input logic [CVA6Cfg.NrCommitPorts-1:0] we_fpr_i,
     // Instructions to commit - COMMIT_STAGE
     output scoreboard_entry_t [CVA6Cfg.NrCommitPorts-1:0] commit_instr_o,
+    // A younger timer-interrupt exception entry is already queued behind the current commit head
+    output logic revoke_irq_behind_o,
     // Commit acknowledge - COMMIT_STAGE
     input logic [CVA6Cfg.NrCommitPorts-1:0] commit_ack_i,
     // Issue stall - PERF_COUNTERS
@@ -193,6 +195,7 @@ module issue_stage
       .orig_instr_o         (orig_instr_sb_iro),
       .issue_instr_valid_o  (issue_instr_valid_sb_iro),
       .issue_ack_i          (issue_ack_iro_sb),
+      .revoke_irq_behind_o  (revoke_irq_behind_o),
 
       .resolved_branch_i(resolved_branch_i),
       .trans_id_i       (trans_id_i),

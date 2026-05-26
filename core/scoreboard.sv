@@ -57,6 +57,8 @@ module scoreboard #(
     // advertise instruction to commit stage, if commit_ack_i is asserted advance the commit pointer
     // TO_BE_COMPLETED - TO_BE_COMPLETED
     output ariane_pkg::scoreboard_entry_t [CVA6Cfg.NrCommitPorts-1:0] commit_instr_o,
+    // A younger timer-interrupt exception entry is already queued behind the current commit head
+    output logic                                                 revoke_irq_behind_o,
     // TO_BE_COMPLETED - TO_BE_COMPLETED
     input  logic                          [CVA6Cfg.NrCommitPorts-1:0] commit_ack_i,
 
@@ -128,11 +130,43 @@ module scoreboard #(
     decoded_instr = decoded_instr_i;
   end
 
+  function automatic logic is_timer_interrupt(input riscv::xlen_t cause);
+    unique case (cause)
+      riscv::M_TIMER_INTERRUPT,
+      riscv::S_TIMER_INTERRUPT,
+      riscv::VS_TIMER_INTERRUPT: is_timer_interrupt = 1'b1;
+      default:                   is_timer_interrupt = 1'b0;
+    endcase
+  endfunction
+
   // output commit instruction directly
   always_comb begin : commit_ports
     for (int unsigned i = 0; i < CVA6Cfg.NrCommitPorts; i++) begin
       commit_instr_o[i] = mem_q[commit_pointer_q[i]].sbe;
       commit_instr_o[i].trans_id = commit_pointer_q[i];
+    end
+  end
+
+  // Revoke only yields for a timer interrupt that has already been materialized
+  // into a younger scoreboard entry. Earlier exceptions still retire first and
+  // therefore block the timer-interrupt yield path.
+  always_comb begin : younger_timer_irq_scan
+    logic younger_exception_found;
+    int unsigned head_idx;
+    int unsigned sb_idx;
+
+    revoke_irq_behind_o = 1'b0;
+    younger_exception_found = 1'b0;
+    head_idx = commit_pointer_q[0];
+
+    for (int unsigned offset = 1; offset < ariane_pkg::NR_SB_ENTRIES; offset++) begin
+      sb_idx = (head_idx + offset) % ariane_pkg::NR_SB_ENTRIES;
+      if (!younger_exception_found &&
+          mem_q[sb_idx].issued &&
+          mem_q[sb_idx].sbe.ex.valid) begin
+        revoke_irq_behind_o = is_timer_interrupt(mem_q[sb_idx].sbe.ex.cause);
+        younger_exception_found = 1'b1;
+      end
     end
   end
 

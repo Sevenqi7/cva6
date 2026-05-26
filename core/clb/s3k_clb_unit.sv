@@ -34,7 +34,10 @@ module s3k_clb_unit
   // Capability-table memory request - DCACHE
   output dcache_req_i_t dcache_req_o,
   // Capability-table memory response - DCACHE
-  input  dcache_req_o_t dcache_resp_i
+  input  dcache_req_o_t dcache_resp_i,
+
+  // A younger timer-interrupt exception entry is already queued behind the current commit head
+  input  logic          revoke_irq_behind_i
 );
 
   localparam int unsigned LineSelectWidth = (NumLines > 1) ? $clog2(NumLines) : 1;
@@ -53,7 +56,8 @@ module s3k_clb_unit
     StateReadChildMetaReq,   // Request the next child metadata for revoke.
     StateReadChildMetaWait,  // Wait for the child metadata read data.
     StateWriteChildMetaReq,  // Invalidate the child owner for revoke.
-    StateWriteParentMetaReq  // Write reclaimed parent cfree for revoke.
+    StateWriteParentMetaReq  // Write reclaimed parent cfree for revoke and
+                             // decide whether to continue or return.
   } state_e;
 
   // Tracks which memory-backed command is being serviced by the FSM.
@@ -61,7 +65,7 @@ module s3k_clb_unit
     MemOpNone,   // No memory operation is active.
     MemOpGet,    // uclb.get missed in the hardware table.
     MemOpDelete, // uclb.delete is reading and clearing a table entry.
-    MemOpRevoke  // uclb.revoke reclaims one child capability.
+    MemOpRevoke  // uclb.revoke reclaims a subtree until completion or timer-interrupt yield.
   } mem_op_e;
 
   state_e state_q;
@@ -80,6 +84,7 @@ module s3k_clb_unit
   logic [63:0]  write_parent_meta_q;
   logic [10:0]  revoke_child_index_q;
   logic [11:0]  revoke_child_index_sum;
+  logic [11:0]  revoke_next_child_index_sum;
   logic [15:0]  revoke_remaining_q;
   // Pulsed one cycle after a D$ grant to validate the outstanding tag.
   logic         tag_valid_q;
@@ -117,6 +122,8 @@ module s3k_clb_unit
   // child offset relative to the parent capability index.
   assign revoke_child_index_sum = {1'b0, pending_index_q} +
                                   {1'b0, dcache_resp_i.data_rdata[26:16]};
+  assign revoke_next_child_index_sum = {1'b0, pending_index_q} +
+                                       {1'b0, write_parent_meta_q[26:16]};
 
   // The in-memory capability table stores one 16-byte entry per index.
   function automatic logic [63:0] ctable_addr(
@@ -480,9 +487,10 @@ module s3k_clb_unit
               end
 
               ClbCmdURevoke: begin
-                // uclb.revoke reclaims one child capability per instruction.
-                // Software repeats the instruction until the returned
-                // remaining-child count reaches zero.
+                // uclb.revoke walks the child subtree in hardware. It returns
+                // zero when the subtree is fully reclaimed, or a non-zero
+                // remaining count when a younger timer interrupt is already
+                // queued at the parent writeback safe point.
                 if (cmd_i.priv != PrivU) begin
                   set_illegal_result();
                 end else if (!user_index_in_range(cmd_i.rs1_value)) begin
@@ -647,10 +655,24 @@ module s3k_clb_unit
         end
 
         StateWriteParentMetaReq: begin
-          // Finish revoke and return the remaining unrevoked descendant count.
+          // Finish the current revoke round. If more descendants remain and no
+          // younger timer interrupt is already queued at this commit-visible
+          // safe point, continue with the next child capability in the subtree.
           if (dcache_resp_i.data_gnt) begin
-            set_ok_result({48'b0, revoke_remaining_q}, 1'b1);
-            state_q <= StateIdle;
+            if ((revoke_remaining_q == 16'd0) || revoke_irq_behind_i) begin
+              set_ok_result({48'b0, revoke_remaining_q}, 1'b1);
+              state_q <= StateIdle;
+            end else if ((write_parent_meta_q[31:27] != '0) ||
+                         revoke_next_child_index_sum[11]) begin
+              set_ok_result(ErrorValue, 1'b1);
+              state_q <= StateIdle;
+            end else begin
+              read_meta_q        <= write_parent_meta_q;
+              revoke_child_index_q <= revoke_next_child_index_sum[10:0];
+              pending_addr_q     <= ctable_addr(pending_cmd_q.ctable_base,
+                                                revoke_next_child_index_sum[10:0]);
+              state_q            <= StateReadChildMetaReq;
+            end
           end
         end
 

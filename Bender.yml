@@ -137,6 +137,7 @@ sources:
 
       # CVXIF
       - core/include/instr_tracer_pkg.sv
+      - core/include/cva6_irq_arbiter_pkg.sv
       - core/include/cvxif_pkg.sv
       - core/cvxif_example/include/cvxif_instr_pkg.sv
       - core/cvxif_fu.sv
